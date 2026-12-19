@@ -28,10 +28,51 @@ from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
 RATE = 16000
 MAX_SECONDS = 28.0          # Whisper hears 30 s at most
+
+# "Zoom": for fast speech, log-mel features with a hop k times shorter (and a 30/k s input), so k-times-faster speech
+# fills the encoder like speech k times slower; the encoder's 20 ms step is otherwise coarser than 12x speech sounds.
+# ZOOM_AT lists (lowest speed, zoom, window in samples); set from zoom_eval.py results. The app knows its speed, so
+# it picks the same zoom when it runs the model.
+ZOOM_AT = [(0, 1, 400)]
+_extractors = {}
+
+
+def zoom_for(speed):
+    return [z for z in ZOOM_AT if speed >= z[0]][-1][1:]
+
+
+def max_seconds(speed):
+    return MAX_SECONDS / zoom_for(speed)[0] if zoom_for(speed)[0] > 1 else MAX_SECONDS
+
+
+def features_for(audios, speed, processor, tensors="np"):
+    zoom, window = zoom_for(speed)
+    if zoom == 1 and window == 400:
+        fx = processor.feature_extractor
+    else:
+        key = (zoom, window, processor.feature_extractor.feature_size)  # 80 bands (small) or 128 (large-v3, turbo)
+        if key not in _extractors:
+            from transformers import WhisperFeatureExtractor
+            _extractors[key] = WhisperFeatureExtractor(feature_size=key[2], sampling_rate=RATE, hop_length=160 // zoom,
+                                                       n_fft=window, chunk_length=30 // zoom)
+        fx = _extractors[key]
+    features = fx(audios, sampling_rate=RATE, return_tensors=tensors).input_features
+    if features.shape[-1] != 3000:  # hop rounding: exactly 3000 frames
+        pad = 3000 - features.shape[-1]
+        features = np.pad(features, [(0, 0)] * (features.ndim - 1) + [(0, max(0, pad))])[..., :3000] if tensors == "np" \
+            else torch.nn.functional.pad(features, (0, max(0, pad)))[..., :3000]
+    return features
 MAX_WORDS = 200             # and writes at most 448 tokens
-SPEEDS = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12]
-WEIGHTS = [1, 1, 2, 2, 3, 3, 3, 3, 2, 2, 1]
-EVAL_SPEEDS = [1, 2, 3, 4, 6, 8, 12]
+# Training speeds are continuous: a span is drawn by weight, then a speed anywhere inside it, so every speed a
+# listener might pick (4.5x, 3.7x...) is trained, not just round numbers. Spans per unit of speed are weighted
+# by how much listening happens there: most at 3-6x.
+SPANS = [(1, 2, 1), (2, 3, 1.5), (3, 4, 2), (4, 5, 3), (5, 6, 3), (6, 8, 2), (8, 10, 2), (10, 12, 2)]  # round 2: far more 8-12x
+EVAL_SPEEDS = [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8, 10, 12]
+
+
+def draw_speed(rng):
+    low, high, _ = rng.choices(SPANS, [(b - a) * w for a, b, w in SPANS])[0]
+    return round(rng.uniform(low, high), 2)
 
 normalize = jiwer.Compose([jiwer.ToLowerCase(), jiwer.RemovePunctuation(), jiwer.RemoveMultipleSpaces(), jiwer.Strip()])
 
@@ -46,6 +87,16 @@ def load_chapters(folder):
     return [[(audio, text) for _, audio, text in sorted(rows)] for rows in chapters.values()]
 
 
+def load_mls(paths):
+    """Multilingual LibriSpeech English (public LibriVox audiobooks): utterances grouped by speaker and book, in
+    reading order, so consecutive sentences join into passages as LibriSpeech chapters do."""
+    chapters = defaultdict(list)
+    for path in paths:
+        for row in pq.read_table(path, columns=["audio", "transcript", "speaker_id", "book_id", "original_path", "begin_time"]).to_pylist():
+            chapters[(row["speaker_id"], row["book_id"])].append(((row["original_path"], row["begin_time"]), row["audio"]["bytes"], row["transcript"]))
+    return [[(audio, text) for _, audio, text in sorted(rows, key=lambda r: r[0])] for rows in chapters.values()]
+
+
 def decode(audio_bytes):
     samples, rate = soundfile.read(io.BytesIO(audio_bytes), dtype="float32")
     assert rate == RATE
@@ -54,37 +105,73 @@ def decode(audio_bytes):
 
 def make_example(chapter, speed, rng):
     """Consecutive sentences from a random place in the chapter, sped up: (samples, text)."""
+    limit = max_seconds(speed)
     start = rng.randrange(len(chapter))
     pieces, words, seconds = [], [], 0.0
     gap = np.zeros(int(0.25 * RATE), dtype=np.float32)
     for audio_bytes, text in chapter[start:]:
         samples = decode(audio_bytes)
         more = len(samples) / RATE / speed
-        if pieces and (seconds + more > MAX_SECONDS or len(words) + len(text.split()) > MAX_WORDS):
+        if pieces and (seconds + more > limit or len(words) + len(text.split()) > MAX_WORDS):
             break
         pieces += [samples, gap]
         words += text.split()
         seconds += more + 0.25 / speed
-        if seconds > MAX_SECONDS or len(words) > MAX_WORDS:
+        if seconds > limit or len(words) > MAX_WORDS:
             break
     audio = np.concatenate(pieces)
     if speed != 1:
         audio = speechwarp.speed_up(audio, RATE, speed=speed)
-    audio = audio[: int(MAX_SECONDS * RATE)]
+    audio = audio[: int(limit * RATE)]
     return audio, " ".join(words).lower()
 
 
+def load_books(folder, skip=()):
+    """Books made by prep_books.py: [(audio int16 memmap, [[word, start, end], ...] per stretch), ...]."""
+    books = []
+    for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
+        info = json.load(open(path))
+        if info["id"] in skip:
+            continue
+        audio = np.load(path[:-5] + ".npy", mmap_mode="r")
+        books.append((info["id"], audio, [words for _, words in info["stretches"] if len(words) > 20]))
+    return books
+
+
+def make_book_example(book, speed, rng):
+    """Consecutive words from a random place in a book, as long as fit 28 s once sped up: (samples, text).
+    The words' times come from the 1x transcript, so the cut falls in the gaps between words."""
+    _, audio, stretches = book
+    words = rng.choice(stretches)
+    first = rng.randrange(len(words) - 1)
+    last = first
+    while (last + 1 < len(words) and last + 1 - first < MAX_WORDS
+           and (words[last + 1][2] - words[first][1] + 0.3) / speed <= max_seconds(speed)):
+        last += 1
+    start = max(0.0, words[first][1] - 0.15)
+    end = words[last][2] + 0.15
+    samples = np.asarray(audio[int(start * RATE): int(end * RATE)], dtype=np.float32) / 32767
+    if speed != 1:
+        samples = speechwarp.speed_up(samples, RATE, speed=speed)
+    return samples[: int(max_seconds(speed) * RATE)], " ".join(w for w, _, _ in words[first:last + 1]).lower()
+
+
 class SpedUp(IterableDataset):
-    def __init__(self, chapters, processor, seed):
+    def __init__(self, chapters, processor, seed, books=(), book_share=0.0):
         self.chapters, self.processor, self.seed = chapters, processor, seed
+        self.books, self.book_share = books, book_share
 
     def __iter__(self):
         info = torch.utils.data.get_worker_info()
-        rng = random.Random(self.seed + (info.id if info else 0) * 7919 + int(time.time()))
+        # Seeded by run seed and worker only (no clock), so a run can be repeated exactly.
+        rng = random.Random(self.seed * 100003 + (info.id if info else 0) * 7919)
         while True:
-            speed = rng.choices(SPEEDS, WEIGHTS)[0]
-            audio, text = make_example(rng.choice(self.chapters), speed, rng)
-            features = self.processor.feature_extractor(audio, sampling_rate=RATE, return_tensors="np").input_features[0]
+            speed = draw_speed(rng)
+            if self.books and rng.random() < self.book_share:
+                audio, text = make_book_example(rng.choice(self.books), speed, rng)
+            else:
+                audio, text = make_example(rng.choice(self.chapters), speed, rng)
+            features = features_for([audio], speed, self.processor)[0]
             labels = self.processor.tokenizer(text).input_ids
             yield features, labels
 
@@ -98,8 +185,12 @@ def collate(batch, pad_id):
     return features, labels
 
 
-def make_eval_set(chapters, per_speed, seed):
+def make_eval_set(chapters, per_speed, seed, book=None):
+    """LibriSpeech validation examples, or (with `book`) examples from a book held out of training: a narrator
+    the model never heard."""
     rng = random.Random(seed)
+    if book is not None:
+        return [(speed, *make_book_example(book, speed, rng)) for speed in EVAL_SPEEDS for _ in range(per_speed)]
     return [(speed, *make_example(rng.choice(chapters), speed, rng)) for speed in EVAL_SPEEDS for _ in range(per_speed)]
 
 
@@ -109,7 +200,7 @@ def evaluate(model, processor, eval_set, device, batch=8):
     heard = defaultdict(list)
     for i in range(0, len(eval_set), batch):
         part = eval_set[i:i + batch]
-        features = processor.feature_extractor([a for _, a, _ in part], sampling_rate=RATE, return_tensors="pt").input_features
+        features = torch.cat([features_for([a], speed, processor, tensors="pt") for speed, a, _ in part])
         with torch.autocast("cuda", dtype=torch.bfloat16):
             ids = model.generate(features.to(device), language="en", task="transcribe", max_new_tokens=440)
         for (speed, _, text), out in zip(part, processor.batch_decode(ids, skip_special_tokens=True)):
@@ -120,6 +211,32 @@ def evaluate(model, processor, eval_set, device, batch=8):
         error = jiwer.wer([normalize(t) for t, _ in pairs], [normalize(o) or "x" for _, o in pairs])
         scores[speed] = max(0.0, 1 - error)
     return scores
+
+
+def write_manifest(args):
+    """Everything needed to repeat this run: arguments, code, libraries, hardware and the exact data files."""
+    import hashlib, platform, subprocess, sys
+    import transformers
+
+    def sha(path):
+        return hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    code = {name: sha(os.path.join(here, name)) for name in sorted(os.listdir(here)) if name.endswith(".py")}
+    data = {}
+    for folder in [os.path.join(args.data, "train.clean.100"), os.path.join(args.data, "validation.clean"), args.mls, args.books]:
+        if folder and os.path.isdir(folder):
+            data[folder] = sorted((f, os.path.getsize(os.path.join(folder, f))) for f in os.listdir(folder)
+                                  if f.endswith((".parquet", ".json")))
+    manifest = {
+        "args": vars(args), "argv": sys.argv, "code_sha256": code,
+        "python": sys.version.split()[0], "torch": torch.__version__, "transformers": transformers.__version__,
+        "speechwarp": getattr(speechwarp, "__version__", "source"), "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "host": platform.node(), "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "data": data,
+        "pip_freeze": subprocess.run([sys.executable, "-m", "pip", "freeze"], capture_output=True, text=True).stdout.splitlines(),
+    }
+    with open(os.path.join(args.out, "manifest.json"), "w") as f:
+        json.dump(manifest, f, indent=1)
 
 
 def main():
@@ -134,8 +251,23 @@ def main():
     parser.add_argument("--eval-every", type=int, default=1000)
     parser.add_argument("--eval-per-speed", type=int, default=24)
     parser.add_argument("--workers", type=int, default=12)
+    parser.add_argument("--books", help="folder made by prep_books.py: audiobooks mixed in with LibriSpeech")
+    parser.add_argument("--book-share", type=float, default=0.6, help="share of training examples from the books")
+    parser.add_argument("--holdout", help="book ID kept out of training and scored separately")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--floor-1x", type=float, default=0.948, help="original Whisper-small's 1x words right on the validation set")
+    parser.add_argument("--floor-2x", type=float, default=0.939)
+    parser.add_argument("--zoom", default="", help='zoom steps "speed:zoom:window,...", e.g. "6:2:400,10:3:266"; empty = none')
+    parser.add_argument("--mls", help="folder of parler-tts/mls_eng parquet (data/): train shards join training, test is scored")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    write_manifest(args)
+    global ZOOM_AT
+    ZOOM_AT = [(0, 1, 400)] + [tuple(float(x) if i == 0 else int(x) for i, x in enumerate(step.split(":")))
+                               for step in args.zoom.split(",") if step]
     log = open(os.path.join(args.out, "log.jsonl"), "a")
 
     def note(**fields):
@@ -146,6 +278,13 @@ def main():
 
     train = load_chapters(os.path.join(args.data, "train.clean.100"))
     valid = load_chapters(os.path.join(args.data, "validation.clean"))
+    mls_test = []
+    if args.mls:
+        mls_train = load_mls(sorted(glob.glob(os.path.join(args.mls, "train-*.parquet"))))
+        # Monitored on MLS dev; MLS test is kept for the final evaluation (paper_eval.py), never looked at here.
+        mls_test = load_mls(glob.glob(os.path.join(args.mls, "dev-*.parquet")))
+        train += mls_train
+        note(event="mls", train_chapters=len(mls_train), dev_chapters=len(mls_test))
     note(event="data", train_chapters=len(train), valid_chapters=len(valid))
 
     device = "cuda"
@@ -157,10 +296,42 @@ def main():
     model.gradient_checkpointing_enable()
     model.config.use_cache = False
 
-    eval_set = make_eval_set(valid, args.eval_per_speed, seed=1)
-    note(event="eval", step=0, words_right={str(k): round(v, 3) for k, v in evaluate(model, processor, eval_set, device).items()})
+    books = load_books(args.books, skip={args.holdout}) if args.books else []
+    held = None
+    if args.books and args.holdout:
+        held = next((b for b in load_books(args.books) if b[0] == args.holdout), None)
+    note(event="books", training=[b[0] for b in books], holdout=held[0] if held else None)
 
-    loader = DataLoader(SpedUp(train, processor, seed=0), batch_size=args.batch, num_workers=args.workers,
+    eval_set = make_eval_set(valid, args.eval_per_speed, seed=1)
+    book_eval = make_eval_set(None, args.eval_per_speed, seed=2, book=held) if held else None
+    mls_eval = make_eval_set(mls_test, args.eval_per_speed, seed=3) if mls_test else None
+
+    # Normal-speed accuracy must not be traded for fast speeds: "best" is kept only if 1x and 2x stay within half a
+    # point of original Whisper-small on this set (94.8%, 93.9% in round 1), and then by the mean over 4-12x.
+    floor = {1: args.floor_1x, 2: args.floor_2x}
+    best = {"score": -1.0}
+
+    def score_all(step):
+        scores = evaluate(model, processor, eval_set, device)
+        note(event="eval", step=step, words_right={str(k): round(v, 3) for k, v in scores.items()})
+        keeps = all(scores.get(k, 1) >= v - 0.005 for k, v in floor.items())
+        fast = float(np.mean([v for k, v in scores.items() if k >= 4]))
+        if step > 0 and keeps and fast > best["score"]:
+            best["score"] = fast
+            model.save_pretrained(os.path.join(args.out, "best"))
+            processor.save_pretrained(os.path.join(args.out, "best"))
+            note(event="best", step=step, fast_mean=round(fast, 3))
+        elif step > 0 and not keeps:
+            note(event="rejected", step=step, reason="1x or 2x below the original model's accuracy")
+        if book_eval:
+            note(event="eval_book", step=step, words_right={str(k): round(v, 3) for k, v in evaluate(model, processor, book_eval, device).items()})
+        if mls_eval:
+            note(event="eval_mls_dev", step=step, words_right={str(k): round(v, 3) for k, v in evaluate(model, processor, mls_eval, device).items()})
+
+    score_all(0)
+
+    loader = DataLoader(SpedUp(train, processor, seed=args.seed, books=books, book_share=args.book_share if books else 0),
+                        batch_size=args.batch, num_workers=args.workers,
                         collate_fn=lambda b: collate(b, processor.tokenizer.pad_token_id), prefetch_factor=4)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     warmup = 300
@@ -194,7 +365,7 @@ def main():
             note(event="train", step=step, loss=round(float(np.mean(losses[-100:])), 4), lr=scheduler.get_last_lr()[0],
                  minutes=round((time.time() - started) / 60, 1))
         if step % args.eval_every == 0 or step == args.steps:
-            note(event="eval", step=step, words_right={str(k): round(v, 3) for k, v in evaluate(model, processor, eval_set, device).items()})
+            score_all(step)
             model.save_pretrained(os.path.join(args.out, "latest"))
             processor.save_pretrained(os.path.join(args.out, "latest"))
 
