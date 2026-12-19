@@ -1,5 +1,8 @@
 import 'dart:async';
 
+// Flutter 3.47 moved Material to package:material_ui; the example keeps the old import so it still builds on
+// earlier Flutter versions as well.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:speechwarp_voice/speechwarp_voice.dart';
 
