@@ -11,7 +11,8 @@ Protocol (fixed before looking at any test result):
   public, speakers disjoint from all training data.
 - Per set, `--chapters` speaker-chapters are drawn with a fixed seed; from each, one continuous stretch of
   consecutive utterances of about 2 minutes (at 1x) is taken: long-form audio, as a listener hears a book.
-- Each stretch is sped up with speechwarp (nonlinear, the app's method) and cut into consecutive pieces of
+- Each stretch is sped up (speechwarp nonlinear, the app's method, by default; --methods compares even
+  speechwarp, WSOLA, phase vocoder and pitch-raising resampling) and cut into consecutive pieces of
   min(28, 100 / speed) seconds -- the same pieces for every system, short enough that no piece needs more words
   than Whisper can write (448 tokens) at any speed. A system with zoom k needs pieces of at most 30/k s; the rule
   above respects that for the zoom settings used (k=2 from 5x, k=3 from 10x).
@@ -36,6 +37,38 @@ from transformers import WhisperForConditionalGeneration, WhisperProcessor
 import train
 
 SPEEDS = [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8, 10, 12]
+METHODS = ["nonlinear", "even", "wsola", "phasevocoder", "resample"]
+
+
+def speed_up(audio, speed, method):
+    """Speech `speed` times faster by one of the compared algorithms (pitch kept, except "resample")."""
+    if speed == 1:
+        return audio
+    if method == "nonlinear":   # speechwarp as the app plays it: pauses and steady sounds compressed most
+        return speechwarp.speed_up(audio, train.RATE, speed=speed)
+    if method == "even":        # speechwarp with the same rate everywhere
+        return speechwarp.speed_up(audio, train.RATE, speed=speed, nonlinear=0.0)
+    if method == "resample":    # faster playback, pitch raised by the same factor
+        from scipy.signal import resample_poly
+        from fractions import Fraction
+        f = Fraction(speed).limit_denominator(100)
+        return resample_poly(audio, f.denominator, f.numerator).astype(np.float32)
+    import audiotsm
+    import audiotsm.io.array as tsm_io
+
+    def stretch(x, rate):
+        reader, writer = tsm_io.ArrayReader(x[np.newaxis]), tsm_io.ArrayWriter(1)
+        getattr(audiotsm, method)(1, speed=rate).run(reader, writer)
+        return writer.data[0].astype(np.float32)
+    if method == "phasevocoder":
+        return stretch(audio, speed)
+    if method == "wsola":
+        # audiotsm's WSOLA overshoots above 2x (asked 4x, gives 6x): stages of at most 2x, measured exact.
+        stages = int(np.ceil(np.log(speed) / np.log(2)))
+        for _ in range(stages):
+            audio = stretch(audio, speed ** (1 / stages))
+        return audio
+    raise SystemExit(f"unknown method {method}")
 STRETCH_SECONDS = 120
 
 
@@ -84,11 +117,12 @@ def main():
     parser.add_argument("--speeds", default=",".join(map(str, SPEEDS)))
     parser.add_argument("--chapters", type=int, default=40)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--methods", default="nonlinear", help=",".join(METHODS))
     args = parser.parse_args()
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     done = set()
     if os.path.exists(args.out):
-        done = {(r["set"], r["system"], r["speed"]) for r in map(json.loads, open(args.out))}
+        done = {(r["set"], r["system"], r["speed"], r.get("method", "nonlinear")) for r in map(json.loads, open(args.out))}
     speeds = [float(s) for s in args.speeds.split(",")]
 
     data = {name: stretches(load_set(name), args.chapters, args.seed) for name in args.sets.split(",")}
@@ -104,14 +138,15 @@ def main():
         model = WhisperForConditionalGeneration.from_pretrained(path, torch_dtype=torch.float16).to("cuda").eval()
         normalize = processor.tokenizer.normalize  # Whisper's EnglishTextNormalizer
         for set_name, items in data.items():
-            for speed in speeds:
-                if (set_name, label, speed) in done:
-                    continue
+            for method, speed in [(m, sp) for m in args.methods.split(",") for sp in speeds]:
+                if (set_name, label, speed, method) in done or (speed == 1 and method != args.methods.split(",")[0]):
+                    continue  # 1x is the same audio whatever the method
                 piece = min(28.0, 100.0 / speed)
                 started = time.time()
-                errors, words, generated = [], [], 0
+                errors, words, generated, before, after = [], [], 0, 0, 0
                 for audio, reference in items:
-                    fast = speechwarp.speed_up(audio, train.RATE, speed=speed) if speed != 1 else audio
+                    fast = speed_up(audio, speed, method)
+                    before, after = before + len(audio), after + len(fast)
                     pieces = [fast[i:i + int(piece * train.RATE)] for i in range(0, len(fast), int(piece * train.RATE))]
                     heard = []
                     for i in range(0, len(pieces), 8):
@@ -125,7 +160,7 @@ def main():
                     errors.append(m.substitutions + m.deletions + m.insertions)
                     words.append(m.hits + m.substitutions + m.deletions)
                 low, high = bootstrap(errors, words, seed=args.seed)
-                row = dict(set=set_name, system=label, model=path, zoom=zoom or None, speed=speed,
+                row = dict(set=set_name, system=label, model=path, zoom=zoom or None, speed=speed, method=method, measured_speed=round(before / after, 3),
                            wer=round(sum(errors) / sum(words), 4), wer_low=round(low, 4), wer_high=round(high, 4),
                            words=int(sum(words)), stretches=len(items), piece_seconds=round(piece, 2),
                            gpu_seconds=round(time.time() - started, 1), tokens=generated, seed=args.seed)
