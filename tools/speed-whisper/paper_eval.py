@@ -37,6 +37,19 @@ from transformers import WhisperForConditionalGeneration, WhisperProcessor
 import train
 
 # Dense where accuracy changes fastest (5-12x); coarse below, where every system is near its 1x accuracy.
+_normalizer = None
+
+
+def NORMALIZE(text):
+    """Whisper's EnglishTextNormalizer, from the original openai/whisper-small tokenizer for every system: saved
+    fine-tuned models lack its spelling table, and all systems must be scored by the same rules."""
+    global _normalizer
+    if _normalizer is None:
+        from transformers import WhisperTokenizer
+        _normalizer = WhisperTokenizer.from_pretrained("openai/whisper-small").normalize
+    return _normalizer(text)
+
+
 SPEEDS = [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8, 9, 10, 11, 12]
 FAST_FROM = 6  # from here, twice the stretches: errors vary most at high speed, and fast audio is cheap to run
 METHODS = ["nonlinear", "even", "wsola", "phasevocoder", "resample"]
@@ -164,7 +177,7 @@ def main():
                                          for step in zoom.split(",") if step]
         processor = WhisperProcessor.from_pretrained(path)
         model = WhisperForConditionalGeneration.from_pretrained(path, torch_dtype=torch.float16).to(args.device).eval()
-        normalize = processor.tokenizer.normalize  # Whisper's EnglishTextNormalizer
+        normalize = NORMALIZE  # the same for every system
         for set_name, items in data.items():
             for method, speed in [(m, sp) for m in args.methods.split(",") for sp in speeds]:
                 if (set_name, label, speed, method) in done or (speed == 1 and method != args.methods.split(",")[0]):
