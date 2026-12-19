@@ -230,6 +230,8 @@ class SpedUp(IterableDataset):
                 audio, text = make_example(rng.choice(self.chapters), speed, rng)
             features = features_for([audio], speed, self.processor)[0]
             labels = self.processor.tokenizer(text).input_ids
+            if len(labels) > 448:  # Whisper's decoder limit: dense text at high speed without zoom can exceed it
+                continue           # (draw another example; runs that never hit this keep the same sample stream)
             yield features, labels
 
 
