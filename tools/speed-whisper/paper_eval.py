@@ -52,7 +52,67 @@ def NORMALIZE(text):
 
 SPEEDS = [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8, 9, 10, 11, 12]
 FAST_FROM = 6  # from here, twice the stretches: errors vary most at high speed, and fast audio is cheap to run
-METHODS = ["nonlinear", "even", "wsola", "phasevocoder", "resample"]
+METHODS = ["nonlinear", "even", "wsola", "phasevocoder", "resample",
+           # pitch games
+           "halfpitch1.5", "halfpitch2", "resample+shiftdown",
+           # speechwarp nonlinear plus an enhancement
+           "nonlinear+presence", "nonlinear+treble", "nonlinear+bass", "nonlinear+preemphasis", "nonlinear+compress",
+           # sharper consonant onsets; and Ghitza & Greenberg-style packets with gaps
+           "nonlinear+transient8", "nonlinear+transient12", "repack40"]
+
+
+def _biquad(kind, freq, gain_db, q=0.707, rate=16000):
+    """RBJ audio-EQ-cookbook biquad: peaking, highshelf or lowshelf. Returns (b, a)."""
+    a_gain = 10 ** (gain_db / 40)
+    w = 2 * np.pi * freq / rate
+    cos, alpha = np.cos(w), np.sin(w) / (2 * q)
+    if kind == "peak":
+        b = [1 + alpha * a_gain, -2 * cos, 1 - alpha * a_gain]
+        a = [1 + alpha / a_gain, -2 * cos, 1 - alpha / a_gain]
+    else:
+        sq = 2 * np.sqrt(a_gain) * alpha
+        if kind == "highshelf":
+            b = [a_gain * ((a_gain + 1) + (a_gain - 1) * cos + sq), -2 * a_gain * ((a_gain - 1) + (a_gain + 1) * cos),
+                 a_gain * ((a_gain + 1) + (a_gain - 1) * cos - sq)]
+            a = [(a_gain + 1) - (a_gain - 1) * cos + sq, 2 * ((a_gain - 1) - (a_gain + 1) * cos), (a_gain + 1) - (a_gain - 1) * cos - sq]
+        else:  # lowshelf
+            b = [a_gain * ((a_gain + 1) - (a_gain - 1) * cos + sq), 2 * a_gain * ((a_gain - 1) - (a_gain + 1) * cos),
+                 a_gain * ((a_gain + 1) - (a_gain - 1) * cos - sq)]
+            a = [(a_gain + 1) + (a_gain - 1) * cos + sq, -2 * ((a_gain - 1) + (a_gain + 1) * cos), (a_gain + 1) + (a_gain - 1) * cos - sq]
+    return np.array(b) / a[0], np.array(a) / a[0]
+
+
+def _enhance(audio, kind):
+    """Speech enhancements applied after the speed-up; output peak-normalised to the input's peak."""
+    from scipy.signal import lfilter
+    peak = float(np.max(np.abs(audio))) or 1.0
+    if kind == "presence":          # consonant clarity: +6 dB around 3.5 kHz, broad
+        out = lfilter(*_biquad("peak", 3500, 6, q=0.6), audio)
+    elif kind == "treble":          # +6 dB shelf above 3 kHz
+        out = lfilter(*_biquad("highshelf", 3000, 6), audio)
+    elif kind == "bass":            # +6 dB shelf below 250 Hz
+        out = lfilter(*_biquad("lowshelf", 250, 6), audio)
+    elif kind == "preemphasis":     # the classic speech-coding tilt
+        out = lfilter([1, -0.97], [1], audio)
+    elif kind.startswith("transient"):  # onsets up to +N dB: gain follows fast/slow envelope ratio
+        amount = float(kind[len("transient"):])
+        def env(a, t):
+            c = np.exp(-1 / (t * train.RATE))
+            return lfilter([1 - c], [1, -c], a)
+        ratio = np.clip(env(np.abs(audio), 0.002) / (env(np.abs(audio), 0.030) + 1e-6), 1, 4)
+        out = audio * 10 ** (env(amount * (ratio - 1) / 3, 0.001) / 20)
+    elif kind == "compress":        # fast RMS compressor, 3:1 above -25 dB (10 ms window), make-up gain
+        frame = 160
+        n = len(audio) // frame * frame
+        env = np.sqrt(np.mean(audio[:n].reshape(-1, frame) ** 2, axis=1) + 1e-9)
+        level = 20 * np.log10(env / peak)
+        gain_db = np.where(level > -25, (level + 25) * (1 / 3 - 1), 0.0)
+        gain = np.repeat(10 ** (gain_db / 20), frame)
+        out = np.concatenate([audio[:n] * gain, audio[n:]])
+    else:
+        raise SystemExit(f"unknown enhancement {kind}")
+    out = np.asarray(out, dtype=np.float32)
+    return out * (peak / (float(np.max(np.abs(out))) or 1.0))
 
 
 def speed_up(audio, speed, method):
@@ -61,6 +121,32 @@ def speed_up(audio, speed, method):
         return audio
     if method == "nonlinear":   # speechwarp as the app plays it: pauses and steady sounds compressed most
         return speechwarp.speed_up(audio, train.RATE, speed=speed)
+    if method.startswith("nonlinear+"):
+        return _enhance(speechwarp.speed_up(audio, train.RATE, speed=speed), method.split("+", 1)[1])
+    if method.startswith("repack"):
+        # Ghitza & Greenberg: compress harder (speed/duty), then packets of `ms` of speech with silences between.
+        ms, duty = float(method[len("repack"):]), 0.67
+        hard = speechwarp.speed_up(audio, train.RATE, speed=speed / duty)
+        n = int(ms / 1000 * train.RATE); gap = int(n * (1 - duty) / duty); fade = np.hanning(96).astype(np.float32)
+        parts = []
+        for i in range(0, len(hard), n):
+            p = hard[i:i + n].copy()
+            if len(p) > 96:
+                p[:48] *= fade[:48]; p[-48:] *= fade[48:]
+            parts += [p, np.zeros(gap, np.float32)]
+        return np.concatenate(parts)
+    if method.startswith("halfpitch"):
+        # Pitch raised by only k (a milder chipmunk): pitch-kept speed-up by speed/k, then resampling by k.
+        k = float(method[len("halfpitch"):])
+        return speed_up(speed_up(audio, speed / k, "phasevocoder") if speed / k > 1 else audio, k, "resample")
+    if method == "resample+shiftdown":
+        # Deliberately unnatural: resample (pitch and formants up by `speed`), then slide every frequency down by a
+        # fixed amount (single-sideband shift) so the first formants land near where they were.
+        from scipy.signal import hilbert
+        fast = speed_up(audio, speed, "resample")
+        shift = 500.0 * (speed - 1) / speed   # Hz: an F1 of ~500 Hz scaled up by `speed`, moved part of the way back
+        t = np.arange(len(fast)) / train.RATE
+        return np.real(hilbert(fast) * np.exp(-2j * np.pi * shift * t)).astype(np.float32)
     if method == "even":        # speechwarp with the same rate everywhere
         return speechwarp.speed_up(audio, train.RATE, speed=speed, nonlinear=0.0)
     if method == "resample":    # faster playback, pitch raised by the same factor
