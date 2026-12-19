@@ -36,7 +36,9 @@ from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
 import train
 
-SPEEDS = [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8, 10, 12]
+# Dense where accuracy changes fastest (5-12x); coarse below, where every system is near its 1x accuracy.
+SPEEDS = [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8, 9, 10, 11, 12]
+FAST_FROM = 6  # from here, twice the stretches: errors vary most at high speed, and fast audio is cheap to run
 METHODS = ["nonlinear", "even", "wsola", "phasevocoder", "resample"]
 
 
@@ -125,7 +127,8 @@ def main():
         done = {(r["set"], r["system"], r["speed"], r.get("method", "nonlinear")) for r in map(json.loads, open(args.out))}
     speeds = [float(s) for s in args.speeds.split(",")]
 
-    data = {name: stretches(load_set(name), args.chapters, args.seed) for name in args.sets.split(",")}
+    # One draw of 2 x chapters per set: speeds below FAST_FROM use the first half, faster speeds all of it.
+    data = {name: stretches(load_set(name), 2 * args.chapters, args.seed) for name in args.sets.split(",")}
     for name, items in data.items():
         print(f"{name}: {len(items)} stretches, {sum(len(a) for a, _ in items) / train.RATE / 60:.0f} min", flush=True)
 
@@ -142,9 +145,10 @@ def main():
                 if (set_name, label, speed, method) in done or (speed == 1 and method != args.methods.split(",")[0]):
                     continue  # 1x is the same audio whatever the method
                 piece = min(28.0, 100.0 / speed)
+                chosen = items if speed >= FAST_FROM else items[: args.chapters]
                 started = time.time()
                 errors, words, generated, before, after = [], [], 0, 0, 0
-                for audio, reference in items:
+                for audio, reference in chosen:
                     fast = speed_up(audio, speed, method)
                     before, after = before + len(audio), after + len(fast)
                     pieces = [fast[i:i + int(piece * train.RATE)] for i in range(0, len(fast), int(piece * train.RATE))]
@@ -162,7 +166,7 @@ def main():
                 low, high = bootstrap(errors, words, seed=args.seed)
                 row = dict(set=set_name, system=label, model=path, zoom=zoom or None, speed=speed, method=method, measured_speed=round(before / after, 3),
                            wer=round(sum(errors) / sum(words), 4), wer_low=round(low, 4), wer_high=round(high, 4),
-                           words=int(sum(words)), stretches=len(items), piece_seconds=round(piece, 2),
+                           words=int(sum(words)), stretches=len(chosen), piece_seconds=round(piece, 2),
                            gpu_seconds=round(time.time() - started, 1), tokens=generated, seed=args.seed)
                 print(json.dumps(row), flush=True)
                 with open(args.out, "a") as f:
