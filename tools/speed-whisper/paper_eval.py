@@ -154,6 +154,7 @@ def main():
     parser.add_argument("--speeds", default=",".join(map(str, SPEEDS)))
     parser.add_argument("--chapters", type=int, default=40)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--batch", type=int, default=32, help="pieces per GPU call (from all stretches)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
     parser.add_argument("--methods", default="nonlinear", help=",".join(METHODS))
     args = parser.parse_args()
@@ -173,8 +174,7 @@ def main():
         spec, _, flags = spec.partition("#")   # "#ctx": each piece is prompted with the transcript so far
         context = "ctx" in flags.split(",")
         path, _, zoom = spec.partition("@")
-        train.ZOOM_AT = [(0, 1, 400)] + [tuple(float(x) if i == 0 else int(x) for i, x in enumerate(step.split(":")))
-                                         for step in zoom.split(",") if step]
+        train.ZOOM_AT = train.parse_zoom(zoom)
         processor = WhisperProcessor.from_pretrained(path)
         model = WhisperForConditionalGeneration.from_pretrained(path, torch_dtype=torch.float16).to(args.device).eval()
         normalize = NORMALIZE  # the same for every system
@@ -187,18 +187,24 @@ def main():
                 started = time.time()
                 errors, words, generated, before, after = [], [], 0, 0, 0
                 syll, talk = 0, 0.0
+                # Speed up and cut every stretch first, then recognise pieces from all stretches together in
+                # length-sorted batches (one stretch alone gives ~2 pieces at 12x: the GPU sat mostly idle).
+                cut, references = [], []
                 for audio, reference in chosen:
                     fast = speed_up(audio, speed, method)
                     before, after = before + len(audio), after + len(fast)
                     syll, talk = syll + syllables(reference), talk + speech_seconds(fast)
-                    pieces = [fast[i:i + int(piece * train.RATE)] for i in range(0, len(fast), int(piece * train.RATE))]
-                    heard = []
-                    if context:
-                        # One piece at a time, each prompted with the last ~200 characters already heard: the
-                        # decoder can use the story so far, as a listener does. Same audio, no extra pieces.
-                        for one in pieces:
+                    step = int(piece * train.RATE)
+                    cut.append([fast[i:i + step] for i in range(0, len(fast), step)])
+                    references.append(reference)
+                heard = [[""] * len(pieces) for pieces in cut]
+                if context:
+                    # One piece at a time per stretch, each prompted with the last ~200 characters already heard:
+                    # the decoder can use the story so far, as a listener does. Same audio, no extra pieces.
+                    for n, pieces in enumerate(cut):
+                        for i, one in enumerate(pieces):
                             features = train.features_for([one], speed, processor, tensors="pt").to(args.device, torch.float16)
-                            so_far = " ".join(heard)[-200:].strip()
+                            so_far = " ".join(heard[n][:i])[-200:].strip()
                             extra = {"prompt_ids": torch.tensor(processor.get_prompt_ids(so_far), device=args.device)} if so_far else {}
                             with torch.no_grad():
                                 ids = model.generate(features, language="en", task="transcribe", max_new_tokens=220, **extra)
@@ -206,15 +212,20 @@ def main():
                             text = processor.batch_decode(ids, skip_special_tokens=True)[0]
                             if so_far and text.strip().startswith(so_far[:40]):
                                 text = text.strip()[len(so_far):]  # some versions echo the prompt
-                            heard.append(text)
-                    else:
-                        for i in range(0, len(pieces), 8):
-                            features = train.features_for(pieces[i:i + 8], speed, processor, tensors="pt").to(args.device, torch.float16)
-                            with torch.no_grad():
-                                ids = model.generate(features, language="en", task="transcribe", max_new_tokens=440)
-                            generated += int((ids != processor.tokenizer.pad_token_id).sum())
-                            heard += processor.batch_decode(ids, skip_special_tokens=True)
-                    ref, hyp = normalize(reference), normalize(" ".join(heard)) or "x"
+                            heard[n][i] = text
+                else:
+                    order = sorted(((n, i) for n, pieces in enumerate(cut) for i in range(len(pieces))),
+                                   key=lambda ni: len(cut[ni[0]][ni[1]]))
+                    for b in range(0, len(order), args.batch):
+                        group = order[b:b + args.batch]
+                        features = train.features_for([cut[n][i] for n, i in group], speed, processor, tensors="pt").to(args.device, torch.float16)
+                        with torch.no_grad():
+                            ids = model.generate(features, language="en", task="transcribe", max_new_tokens=440)
+                        generated += int((ids != processor.tokenizer.pad_token_id).sum())
+                        for (n, i), text in zip(group, processor.batch_decode(ids, skip_special_tokens=True)):
+                            heard[n][i] = text
+                for n, reference in enumerate(references):
+                    ref, hyp = normalize(reference), normalize(" ".join(heard[n])) or "x"
                     m = jiwer.process_words(ref, hyp)
                     errors.append(m.substitutions + m.deletions + m.insertions)
                     words.append(m.hits + m.substitutions + m.deletions)

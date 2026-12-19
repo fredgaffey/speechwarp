@@ -37,8 +37,52 @@ ZOOM_AT = [(0, 1, 400)]
 _extractors = {}
 
 
+def parse_zoom(spec):
+    """ "5:2:200,10:3:266/400" -> ZOOM_AT. Each step is lowest speed:zoom:window, where window may be
+    "window/fft": a shorter window inside a full-size FFT, so no mel band goes empty (plain "266" ties the FFT
+    to the window as WhisperFeatureExtractor does: 11 of 128 bands empty for large-v3 at 266)."""
+    steps = [(0, 1, 400, 400)]
+    for step in filter(None, spec.split(",")):
+        speed, zoom, window = step.split(":")
+        window, _, fft = window.partition("/")
+        steps.append((float(speed), int(zoom), int(window), int(fft or window)))
+    return steps
+
+
 def zoom_for(speed):
-    return [z for z in ZOOM_AT if speed >= z[0]][-1][1:]
+    step = [z for z in ZOOM_AT if speed >= z[0]][-1]
+    return step[1], step[2], (step[3] if len(step) > 3 else step[2])
+
+
+class WindowedFeatureExtractor:
+    """Whisper log-mel features with the hop k times shorter and a Hann window of `window` samples centred in a
+    `fft`-point FFT (mel filters for that FFT size). Same normalisation as Whisper's own extractor."""
+
+    def __init__(self, base, zoom, window, fft):
+        from transformers import WhisperFeatureExtractor
+        self.fx = WhisperFeatureExtractor(feature_size=base.feature_size, sampling_rate=RATE, hop_length=160 // zoom,
+                                          n_fft=fft, chunk_length=30 // zoom)
+        self.window, self.fft, self.hop = window, fft, 160 // zoom
+
+    def __call__(self, audios, sampling_rate, return_tensors="np"):
+        padded = self.fx(audios, sampling_rate=sampling_rate, return_tensors="np", return_attention_mask=False)
+        # Recompute from the padded waveform the extractor made, with the shorter window.
+        waves = torch.from_numpy(np.stack([self._pad(a) for a in audios])).float()
+        window = torch.hann_window(self.window)
+        stft = torch.stft(waves, self.fft, self.hop, win_length=self.window, window=window, return_complex=True)
+        power = (stft[..., :-1].abs() ** 2)
+        mel = torch.from_numpy(self.fx.mel_filters).float().T @ power
+        log = torch.clamp(mel, min=1e-10).log10()
+        log = torch.maximum(log, log.amax(dim=(1, 2), keepdim=True) - 8.0)
+        log = (log + 4.0) / 4.0
+        out = log.numpy() if return_tensors == "np" else log
+        padded["input_features"] = out
+        return padded
+
+    def _pad(self, audio):
+        n = self.fx.n_samples
+        audio = np.asarray(audio, dtype=np.float32)[:n]
+        return np.pad(audio, (0, n - len(audio)))
 
 
 def max_seconds(speed):
@@ -46,15 +90,18 @@ def max_seconds(speed):
 
 
 def features_for(audios, speed, processor, tensors="np"):
-    zoom, window = zoom_for(speed)
-    if zoom == 1 and window == 400:
+    zoom, window, fft = zoom_for(speed)
+    if zoom == 1 and window == 400 and fft == 400:
         fx = processor.feature_extractor
     else:
-        key = (zoom, window, processor.feature_extractor.feature_size)  # 80 bands (small) or 128 (large-v3, turbo)
+        key = (zoom, window, fft, processor.feature_extractor.feature_size)  # 80 bands (small) or 128 (large-v3, turbo)
         if key not in _extractors:
-            from transformers import WhisperFeatureExtractor
-            _extractors[key] = WhisperFeatureExtractor(feature_size=key[2], sampling_rate=RATE, hop_length=160 // zoom,
-                                                       n_fft=window, chunk_length=30 // zoom)
+            if fft == window:
+                from transformers import WhisperFeatureExtractor
+                _extractors[key] = WhisperFeatureExtractor(feature_size=key[3], sampling_rate=RATE, hop_length=160 // zoom,
+                                                           n_fft=window, chunk_length=30 // zoom)
+            else:
+                _extractors[key] = WindowedFeatureExtractor(processor.feature_extractor, zoom, window, fft)
         fx = _extractors[key]
     features = fx(audios, sampling_rate=RATE, return_tensors=tensors).input_features
     if features.shape[-1] != 3000:  # hop rounding: exactly 3000 frames
@@ -266,8 +313,7 @@ def main():
     torch.manual_seed(args.seed)
     write_manifest(args)
     global ZOOM_AT
-    ZOOM_AT = [(0, 1, 400)] + [tuple(float(x) if i == 0 else int(x) for i, x in enumerate(step.split(":")))
-                               for step in args.zoom.split(",") if step]
+    ZOOM_AT = parse_zoom(args.zoom)
     log = open(os.path.join(args.out, "log.jsonl"), "a")
 
     def note(**fields):
