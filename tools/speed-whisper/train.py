@@ -42,6 +42,12 @@ def parse_zoom(spec):
     "window/fft": a shorter window inside a full-size FFT, so no mel band goes empty (plain "266" ties the FFT
     to the window as WhisperFeatureExtractor does: 11 of 128 bands empty for large-v3 at 266)."""
     steps = [(0, 1, 400, 400)]
+    if spec.startswith("cont:"):
+        # Continuous zoom: from `reference` speed up, zoom = speed / reference, so every piece of 100/speed s fills
+        # the 3000-frame input and the encoder always hears speech as if at `reference`x (window 400/zoom in a
+        # `fft`-point FFT). Below `reference`, Whisper's own features.
+        _, reference, fft = spec.split(":")
+        return [("cont", float(reference), int(fft))]
     for step in filter(None, spec.split(",")):
         speed, zoom, window = step.split(":")
         window, _, fft = window.partition("/")
@@ -50,43 +56,47 @@ def parse_zoom(spec):
 
 
 def zoom_for(speed):
+    if ZOOM_AT and ZOOM_AT[0][0] == "cont":
+        _, reference, fft = ZOOM_AT[0]
+        if speed <= reference:
+            return 1, 400, 400
+        zoom = speed / reference
+        return zoom, int(round(400 / zoom)), fft
     step = [z for z in ZOOM_AT if speed >= z[0]][-1]
     return step[1], step[2], (step[3] if len(step) > 3 else step[2])
 
 
 class WindowedFeatureExtractor:
-    """Whisper log-mel features with the hop k times shorter and a Hann window of `window` samples centred in a
-    `fft`-point FFT (mel filters for that FFT size). Same normalisation as Whisper's own extractor."""
+    """Whisper log-mel features for zoom k (may be fractional): hop round(160/k), a Hann window of `window` samples
+    in a `fft`-point FFT (mel filters for that FFT), input 3000 hops long. Whisper's own normalisation."""
 
     def __init__(self, base, zoom, window, fft):
         from transformers import WhisperFeatureExtractor
-        self.fx = WhisperFeatureExtractor(feature_size=base.feature_size, sampling_rate=RATE, hop_length=160 // zoom,
-                                          n_fft=fft, chunk_length=30 // zoom)
-        self.window, self.fft, self.hop = window, fft, 160 // zoom
+        self.hop = int(round(160 / zoom))
+        self.window, self.fft = window, fft
+        self.n_samples = 3000 * self.hop
+        self.mel_filters = WhisperFeatureExtractor(feature_size=base.feature_size, sampling_rate=RATE, hop_length=self.hop,
+                                                   n_fft=fft).mel_filters
 
     def __call__(self, audios, sampling_rate, return_tensors="np"):
-        padded = self.fx(audios, sampling_rate=sampling_rate, return_tensors="np", return_attention_mask=False)
-        # Recompute from the padded waveform the extractor made, with the shorter window.
+        from transformers import BatchFeature
         waves = torch.from_numpy(np.stack([self._pad(a) for a in audios])).float()
-        window = torch.hann_window(self.window)
-        stft = torch.stft(waves, self.fft, self.hop, win_length=self.window, window=window, return_complex=True)
-        power = (stft[..., :-1].abs() ** 2)
-        mel = torch.from_numpy(self.fx.mel_filters).float().T @ power
-        log = torch.clamp(mel, min=1e-10).log10()
+        stft = torch.stft(waves, self.fft, self.hop, win_length=self.window, window=torch.hann_window(self.window),
+                          return_complex=True)
+        power = stft[..., :-1].abs() ** 2
+        log = torch.clamp(torch.from_numpy(self.mel_filters).float().T @ power, min=1e-10).log10()
         log = torch.maximum(log, log.amax(dim=(1, 2), keepdim=True) - 8.0)
         log = (log + 4.0) / 4.0
-        out = log.numpy() if return_tensors == "np" else log
-        padded["input_features"] = out
-        return padded
+        return BatchFeature({"input_features": log.numpy() if return_tensors == "np" else log})
 
     def _pad(self, audio):
-        n = self.fx.n_samples
-        audio = np.asarray(audio, dtype=np.float32)[:n]
-        return np.pad(audio, (0, n - len(audio)))
+        audio = np.asarray(audio, dtype=np.float32)[: self.n_samples]
+        return np.pad(audio, (0, self.n_samples - len(audio)))
 
 
 def max_seconds(speed):
-    return MAX_SECONDS / zoom_for(speed)[0] if zoom_for(speed)[0] > 1 else MAX_SECONDS
+    zoom = zoom_for(speed)[0]
+    return MAX_SECONDS * round(160 / zoom) / 160 if zoom > 1 else MAX_SECONDS
 
 
 def features_for(audios, speed, processor, tensors="np"):
@@ -94,12 +104,12 @@ def features_for(audios, speed, processor, tensors="np"):
     if zoom == 1 and window == 400 and fft == 400:
         fx = processor.feature_extractor
     else:
-        key = (zoom, window, fft, processor.feature_extractor.feature_size)  # 80 bands (small) or 128 (large-v3, turbo)
+        key = (round(zoom, 4), window, fft, processor.feature_extractor.feature_size)  # 80 bands (small) or 128 (large-v3, turbo)
         if key not in _extractors:
-            if fft == window:
+            if fft == window and float(zoom).is_integer():
                 from transformers import WhisperFeatureExtractor
-                _extractors[key] = WhisperFeatureExtractor(feature_size=key[3], sampling_rate=RATE, hop_length=160 // zoom,
-                                                           n_fft=window, chunk_length=30 // zoom)
+                _extractors[key] = WhisperFeatureExtractor(feature_size=key[3], sampling_rate=RATE, hop_length=160 // int(zoom),
+                                                           n_fft=window, chunk_length=30 // int(zoom))
             else:
                 _extractors[key] = WindowedFeatureExtractor(processor.feature_extractor, zoom, window, fft)
         fx = _extractors[key]
@@ -302,6 +312,7 @@ def main():
     parser.add_argument("--book-share", type=float, default=0.6, help="share of training examples from the books")
     parser.add_argument("--holdout", help="book ID kept out of training and scored separately")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--max-words", type=int, default=200, help="words per example (paper_eval pieces hold ~280)")
     parser.add_argument("--floor-1x", type=float, default=0.948, help="original Whisper-small's 1x words right on the validation set")
     parser.add_argument("--floor-2x", type=float, default=0.939)
     parser.add_argument("--zoom", default="", help='zoom steps "speed:zoom:window,...", e.g. "6:2:400,10:3:266"; empty = none')
@@ -312,8 +323,9 @@ def main():
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     write_manifest(args)
-    global ZOOM_AT
+    global ZOOM_AT, MAX_WORDS
     ZOOM_AT = parse_zoom(args.zoom)
+    MAX_WORDS = args.max_words
     log = open(os.path.join(args.out, "log.jsonl"), "a")
 
     def note(**fields):
