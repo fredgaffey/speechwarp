@@ -99,6 +99,7 @@ ios/generated/
 ios/vendor/
 espeak/ios/vendor/
 kokoro/ios/vendor/
+kokoro/ios/onnxruntime/
 espeak/COPYING
 espeak/NOTICE
 kokoro/LICENSE

@@ -27,9 +27,11 @@ let package = Package(
         .trait(name: "Kokoro", description: "Kokoro-82M on ONNX Runtime (SpeechwarpVoiceKokoro's engine). Fetches ONNX Runtime."),
     ],
     dependencies: [
-        // 1.20.0 is the last release that asks for no more than iOS 13 and macOS 11; later ones ask for iOS 15 and
-        // macOS 14, which would raise this whole package's minimum.
-        .package(url: "https://github.com/microsoft/onnxruntime-swift-package-manager", exact: "1.20.0"),
+        // ONNX Runtime for the optional Kokoro voice (trait "Kokoro"). 1.20.0 is the last release that asks for no more
+        // than iOS 13 and macOS 11; later ones ask for iOS 15 and macOS 14, which would raise this whole package's
+        // minimum. Microsoft's package, vendored after its removal from GitHub, with Microsoft's own checksums
+        // (third_party/onnxruntime-swift-package-manager/VENDORED.md).
+        .package(path: "third_party/onnxruntime-swift-package-manager"),
     ],
     targets: [
         .target(

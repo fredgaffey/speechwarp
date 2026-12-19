@@ -20,7 +20,12 @@ ENV['SPEECHWARP_KOKORO'] = '1'          # at the top
 
 target 'YourApp' do
   config = use_native_modules!
-  pod 'onnxruntime-objc', :modular_headers => true   # Swift imports it
+  # ONNX Runtime 1.20.0. Its CocoaPods download host (download.onnxruntime.ai) went away with Microsoft's ONNX
+  # Runtime repositories in November 2026; this package carries Microsoft's specs and sources, with the binary
+  # checked against Microsoft's own checksum (ios/onnxruntime/VENDORED.md).
+  ort = '../node_modules/react-native-speechwarp-voice-kokoro/ios/onnxruntime'
+  pod 'onnxruntime-c', :podspec => "#{ort}/onnxruntime-c.podspec.json"
+  pod 'onnxruntime-objc', :path => ort, :modular_headers => true   # Swift imports it
   # ...
 ```
 

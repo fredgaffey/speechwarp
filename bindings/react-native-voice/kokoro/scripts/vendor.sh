@@ -22,3 +22,12 @@ for file in "$root"/bindings/swift/Sources/SpeechwarpVoiceKokoro/*.swift; do
 done
 
 cp "$root/LICENSE" "$root/NOTICE" "$here/"
+
+# ONNX Runtime's own download host is gone: Microsoft's 1.20.0 pods, as vendored in third_party (VENDORED.md there),
+# go in the package so an app's Podfile can use them (see README).
+ort="$here/ios/onnxruntime"
+rm -rf "$ort"
+mkdir -p "$ort"
+src="$root/third_party/onnxruntime-swift-package-manager"
+cp -R "$src/objectivec" "$ort/"
+cp "$src/LICENSE" "$src/VENDORED.md" "$src/onnxruntime-c.podspec.json" "$src/onnxruntime-objc.podspec.json" "$ort/"

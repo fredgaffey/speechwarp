@@ -19,8 +19,11 @@ target 'SpeechwarpVoiceExample' do
 
   # Kokoro's engine (react-native-speechwarp-voice-kokoro) only with SPEECHWARP_KOKORO=1: ONNX Runtime is large.
   # Swift imports its Objective-C pod, which needs a module map.
+  # ONNX Runtime's own download host is gone: Microsoft's 1.20.0 pods, from third_party (see VENDORED.md there).
   if ENV['SPEECHWARP_KOKORO'] == '1'
-    pod 'onnxruntime-objc', :modular_headers => true
+    ort = '../../../../third_party/onnxruntime-swift-package-manager'
+    pod 'onnxruntime-c', :podspec => "#{ort}/onnxruntime-c.podspec.json"
+    pod 'onnxruntime-objc', :path => ort, :modular_headers => true
   end
 
   use_react_native!(
