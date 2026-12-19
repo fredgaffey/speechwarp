@@ -205,9 +205,12 @@ def main():
                         for i, one in enumerate(pieces):
                             features = train.features_for([one], speed, processor, tensors="pt").to(args.device, torch.float16)
                             so_far = " ".join(heard[n][:i])[-200:].strip()
-                            extra = {"prompt_ids": torch.tensor(processor.get_prompt_ids(so_far), device=args.device)} if so_far else {}
+                            prompt = processor.get_prompt_ids(so_far) if so_far else []
+                            extra = {"prompt_ids": torch.tensor(prompt, device=args.device)} if so_far else {}
+                            # The prompt shares the decoder's 448 positions: give the transcript all that is left.
+                            room = 448 - len(prompt) - 8
                             with torch.no_grad():
-                                ids = model.generate(features, language="en", task="transcribe", max_new_tokens=220, **extra)
+                                ids = model.generate(features, language="en", task="transcribe", max_new_tokens=room, **extra)
                             generated += int((ids != processor.tokenizer.pad_token_id).sum())
                             text = processor.batch_decode(ids, skip_special_tokens=True)[0]
                             if so_far and text.strip().startswith(so_far[:40]):
