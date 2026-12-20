@@ -282,7 +282,9 @@ def main():
             for method, speed in [(m, sp) for m in args.methods.split(",") for sp in speeds]:
                 if (set_name, label, speed, method) in done or (speed == 1 and method != args.methods.split(",")[0]):
                     continue  # 1x is the same audio whatever the method
-                piece = min(28.0, 100.0 / speed, train.max_seconds(speed))  # never longer than the zoomed window
+                # 28 s of original speech fits the 448-token decoder: at most 28/speed s of slowed audio; never longer
+                # than the (zoomed) input window.
+                piece = min(28.0 / min(speed, 1.0), 100.0 / speed, train.max_seconds(speed))
                 chosen = items if speed >= FAST_FROM else items[: args.chapters]
                 started = time.time()
                 errors, words, generated, before, after = [], [], 0, 0, 0

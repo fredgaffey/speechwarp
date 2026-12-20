@@ -46,8 +46,11 @@ def parse_zoom(spec):
         # Continuous zoom: from `reference` speed up, zoom = speed / reference, so every piece of 100/speed s fills
         # the 3000-frame input and the encoder always hears speech as if at `reference`x (window 400/zoom in a
         # `fft`-point FFT). Below `reference`, Whisper's own features.
-        _, reference, fft = spec.split(":")
-        return [("cont", float(reference), int(fft))]
+        # "cont:REF:FFT:SLOW" also zooms OUT below SLOWx (zoom = speed / SLOW < 1: longer hop and window), so
+        # slowed-down speech reaches the encoder at about SLOWx. Without SLOW, speeds below 1x use Whisper's features.
+        parts = spec.split(":")
+        slow = float(parts[3]) if len(parts) > 3 else None
+        return [("cont", float(parts[1]), int(parts[2]), slow)]
     for step in filter(None, spec.split(",")):
         speed, zoom, window = step.split(":")
         window, _, fft = window.partition("/")
@@ -57,7 +60,11 @@ def parse_zoom(spec):
 
 def zoom_for(speed):
     if ZOOM_AT and ZOOM_AT[0][0] == "cont":
-        _, reference, fft = ZOOM_AT[0]
+        _, reference, fft, slow = ZOOM_AT[0]
+        if slow and speed < slow:
+            zoom = speed / slow                       # < 1: zoom out
+            window = int(round(400 / zoom))
+            return zoom, window, max(fft, window)     # the FFT must hold the longer window
         if speed <= reference:
             return 1, 400, 400
         zoom = speed / reference
@@ -96,7 +103,7 @@ class WindowedFeatureExtractor:
 
 def max_seconds(speed):
     zoom = zoom_for(speed)[0]
-    return MAX_SECONDS * round(160 / zoom) / 160 if zoom > 1 else MAX_SECONDS
+    return MAX_SECONDS * round(160 / zoom) / 160 if zoom != 1 else MAX_SECONDS
 
 
 def features_for(audios, speed, processor, tensors="np"):
