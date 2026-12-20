@@ -22,6 +22,7 @@ Protocol (fixed before looking at any test result):
 Each result is one JSON line; existing lines are skipped, so the script can be stopped and resumed.
 """
 import argparse
+from collections import Counter
 import glob
 import json
 import os
@@ -174,22 +175,33 @@ STRETCH_SECONDS = 120
 
 
 def stretches(chapters, count, seed):
-    """`count` stretches of consecutive utterances, ~2 min each, from distinct chapters: [(audio 16 kHz, text)]."""
+    """`count` stretches of consecutive utterances, ~2 min each, from distinct chapters:
+    [(audio 16 kHz, text, vocabulary)]. The vocabulary is the chapter's distinctive words (names, unusual words)
+    taken only from the chapter OUTSIDE the stretch, as an app would know a book's names from other chapters."""
     rng = random.Random(seed)
     picked = rng.sample(chapters, min(count, len(chapters)))
+    # How many chapters use each word: words used by few chapters are that book's own (names, places, jargon).
+    spread = Counter(w for chapter in chapters for w in {w for _, t in chapter for w in t.lower().split()})
     out = []
     for chapter in picked:
         start = rng.randrange(max(1, len(chapter) - 10))
-        audio, words, seconds = [], [], 0.0
+        audio, words, seconds, end = [], [], 0.0, start
         for audio_bytes, text in chapter[start:]:
             samples = train.decode(audio_bytes)
             audio += [samples, np.zeros(int(0.25 * train.RATE), dtype=np.float32)]
             words.append(text)
             seconds += len(samples) / train.RATE + 0.25
+            end += 1
             if seconds >= STRETCH_SECONDS:
                 break
-        out.append((np.concatenate(audio), " ".join(words)))
+        elsewhere = Counter(w for _, t in chapter[:start] + chapter[end:] for w in t.lower().split())
+        distinctive = [w for w, n in elsewhere.most_common()
+                       if spread[w] <= max(2, len(chapters) // 50) and len(w) > 2]
+        out.append((np.concatenate(audio), " ".join(words), " ".join(distinctive[:VOCAB_WORDS])))
     return out
+
+
+VOCAB_WORDS = 40
 
 
 def syllables(text):
@@ -254,12 +266,13 @@ def main():
     # One draw of 2 x chapters per set: speeds below FAST_FROM use the first half, faster speeds all of it.
     data = {name: stretches(load_set(name), 2 * args.chapters, args.seed) for name in args.sets.split(",")}
     for name, items in data.items():
-        print(f"{name}: {len(items)} stretches, {sum(len(a) for a, _ in items) / train.RATE / 60:.0f} min", flush=True)
+        print(f"{name}: {len(items)} stretches, {sum(len(a) for a, *_ in items) / train.RATE / 60:.0f} min", flush=True)
 
     for system in args.system:
         label, _, spec = system.partition("=")
         spec, _, flags = spec.partition("#")   # "#ctx": each piece is prompted with the transcript so far
         context = "ctx" in flags.split(",")
+        vocab = "vocab" in flags.split(",")   # "#vocab": each piece is prompted with the chapter's distinctive words
         path, _, zoom = spec.partition("@")
         train.ZOOM_AT = train.parse_zoom(zoom)
         processor = WhisperProcessor.from_pretrained(path)
@@ -269,7 +282,7 @@ def main():
             for method, speed in [(m, sp) for m in args.methods.split(",") for sp in speeds]:
                 if (set_name, label, speed, method) in done or (speed == 1 and method != args.methods.split(",")[0]):
                     continue  # 1x is the same audio whatever the method
-                piece = min(28.0, 100.0 / speed)
+                piece = min(28.0, 100.0 / speed, train.max_seconds(speed))  # never longer than the zoomed window
                 chosen = items if speed >= FAST_FROM else items[: args.chapters]
                 started = time.time()
                 errors, words, generated, before, after = [], [], 0, 0, 0
@@ -277,7 +290,7 @@ def main():
                 # Speed up and cut every stretch first, then recognise pieces from all stretches together in
                 # length-sorted batches (one stretch alone gives ~2 pieces at 12x: the GPU sat mostly idle).
                 cut, references = [], []
-                for audio, reference in chosen:
+                for audio, reference, _ in chosen:
                     fast = speed_up(audio, speed, method)
                     before, after = before + len(audio), after + len(fast)
                     syll, talk = syll + syllables(reference), talk + speech_seconds(fast)
@@ -285,13 +298,15 @@ def main():
                     cut.append([fast[i:i + step] for i in range(0, len(fast), step)])
                     references.append(reference)
                 heard = [[""] * len(pieces) for pieces in cut]
-                if context:
+                if context or vocab:
                     # One piece at a time per stretch, each prompted with the last ~200 characters already heard:
                     # the decoder can use the story so far, as a listener does. Same audio, no extra pieces.
                     for n, pieces in enumerate(cut):
                         for i, one in enumerate(pieces):
                             features = train.features_for([one], speed, processor, tensors="pt").to(args.device, torch.float16)
-                            so_far = " ".join(heard[n][:i])[-200:].strip()
+                            so_far = " ".join(heard[n][:i])[-200:].strip() if context else ""
+                            if vocab and chosen[n][2]:
+                                so_far = (chosen[n][2] + ". " + so_far).strip()
                             prompt = processor.get_prompt_ids(so_far) if so_far else []
                             extra = {"prompt_ids": torch.tensor(prompt, device=args.device)} if so_far else {}
                             # The prompt shares the decoder's 448 positions: give the transcript all that is left.
@@ -326,7 +341,7 @@ def main():
                 low, high = bootstrap(errors, words, seed=args.seed)
                 row = dict(set=set_name, system=label, model=path, zoom=zoom or None, speed=speed, method=method, measured_speed=round(before / after, 3),
                            syllables_per_second=round(syll / (after / train.RATE), 2), articulation_rate=round(syll / max(talk, 1e-6), 2),
-                           context=context,
+                           context=context, vocab=vocab,
                            wer=round(sum(errors) / sum(words), 4), wer_low=round(low, 4), wer_high=round(high, 4),
                            words=int(sum(words)), stretches=len(chosen), piece_seconds=round(piece, 2),
                            gpu_seconds=round(time.time() - started, 1), tokens=generated, seed=args.seed)

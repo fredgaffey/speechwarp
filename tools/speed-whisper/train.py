@@ -15,7 +15,7 @@ import math
 import os
 import random
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import jiwer
 import numpy as np
@@ -224,10 +224,24 @@ def make_book_example(book, speed, rng):
     return samples[: int(max_seconds(speed) * RATE)], " ".join(w for w, _, _ in words[first:last + 1]).lower()
 
 
+def chapter_vocabulary(chapters, limit=60):
+    """Each chapter's distinctive words (names, places, unusual words): words used by few chapters, most frequent
+    first. The same idea as paper_eval's #vocab prompts, so training matches how prompts are used at test time."""
+    spread = Counter(w for chapter in chapters for w in {w for _, t in chapter for w in t.lower().split()})
+    rare = max(2, len(chapters) // 50)
+    out = []
+    for chapter in chapters:
+        counts = Counter(w for _, t in chapter for w in t.lower().split())
+        out.append([w for w, _ in counts.most_common() if spread[w] <= rare and len(w) > 2][:limit])
+    return out
+
+
 class SpedUp(IterableDataset):
-    def __init__(self, chapters, processor, seed, books=(), book_share=0.0):
+    def __init__(self, chapters, processor, seed, books=(), book_share=0.0, prompt_share=0.0):
         self.chapters, self.processor, self.seed = chapters, processor, seed
         self.books, self.book_share = books, book_share
+        self.prompt_share = prompt_share
+        self.vocab = chapter_vocabulary(chapters) if prompt_share else None
 
     def __iter__(self):
         info = torch.utils.data.get_worker_info()
@@ -235,24 +249,56 @@ class SpedUp(IterableDataset):
         rng = random.Random(self.seed * 100003 + (info.id if info else 0) * 7919)
         while True:
             speed = draw_speed(rng)
+            index = None
             if self.books and rng.random() < self.book_share:
                 audio, text = make_book_example(rng.choice(self.books), speed, rng)
             else:
-                audio, text = make_example(rng.choice(self.chapters), speed, rng)
+                index = rng.randrange(len(self.chapters))
+                audio, text = make_example(self.chapters[index], speed, rng)
             features = features_for([audio], speed, self.processor)[0]
             labels = self.processor.tokenizer(text).input_ids
             if len(labels) > 448:  # Whisper's decoder limit: dense text at high speed without zoom can exceed it
                 continue           # (draw another example; runs that never hit this keep the same sample stream)
-            yield features, labels
+            if not self.prompt_share:
+                yield features, labels
+                continue
+            prompt = []
+            if index is not None and rng.random() < self.prompt_share:
+                # A book's names as an app would know them: about half kept, shuffled, and one time in five a
+                # different chapter's words, so the model learns to use a prompt without trusting it blindly.
+                source = self.vocab[rng.randrange(len(self.vocab))] if rng.random() < 0.2 else self.vocab[index]
+                words = [w for w in source if rng.random() < 0.5]
+                rng.shuffle(words)
+                if words:
+                    prompt = self.processor.get_prompt_ids(" ".join(words[:40])).tolist()
+                    prompt = prompt[: max(0, 448 - len(labels) - 1)]
+            yield features, prompt, labels
 
 
 def collate(batch, pad_id):
+    if len(batch[0]) == 3:
+        return collate_prompted(batch, pad_id)
     features = torch.tensor(np.stack([f for f, _ in batch]))
     longest = max(len(l) for _, l in batch)
     labels = torch.full((len(batch), longest), -100, dtype=torch.long)
     for i, (_, l) in enumerate(batch):
         labels[i, : len(l)] = torch.tensor(l)
     return features, labels
+
+
+def collate_prompted(batch, pad_id):
+    """With previous-text prompts: decoder inputs are prompt + transcript tokens; the loss covers only what comes
+    after the start-of-transcript token (the prompt and the start token itself are given, not predicted)."""
+    features = torch.tensor(np.stack([f for f, _, _ in batch]))
+    sequences = [(p + l, len(p)) for _, p, l in batch]          # l starts with <|startoftranscript|>
+    longest = max(len(seq) for seq, _ in sequences) - 1
+    inputs = torch.full((len(batch), longest), pad_id, dtype=torch.long)
+    labels = torch.full((len(batch), longest), -100, dtype=torch.long)
+    for i, (seq, given) in enumerate(sequences):
+        seq = torch.tensor(seq)
+        inputs[i, : len(seq) - 1] = seq[:-1]
+        labels[i, given: len(seq) - 1] = seq[given + 1:]
+    return features, inputs, labels
 
 
 def make_eval_set(chapters, per_speed, seed, book=None):
@@ -329,6 +375,8 @@ def main():
     parser.add_argument("--floor-1x", type=float, default=0.948, help="original Whisper-small's 1x words right on the validation set")
     parser.add_argument("--floor-2x", type=float, default=0.939)
     parser.add_argument("--zoom", default="", help='zoom steps "speed:zoom:window,...", e.g. "6:2:400,10:3:266"; empty = none')
+    parser.add_argument("--prompt-share", type=float, default=0.0,
+                        help="share of examples whose decoder is prompted with the chapter's distinctive words")
     parser.add_argument("--mls", help="folder of parler-tts/mls_eng parquet (data/): train shards join training, test is scored")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -401,7 +449,8 @@ def main():
 
     score_all(0)
 
-    loader = DataLoader(SpedUp(train, processor, seed=args.seed, books=books, book_share=args.book_share if books else 0),
+    loader = DataLoader(SpedUp(train, processor, seed=args.seed, books=books, book_share=args.book_share if books else 0,
+                               prompt_share=args.prompt_share),
                         batch_size=args.batch, num_workers=args.workers,
                         collate_fn=lambda b: collate(b, processor.tokenizer.pad_token_id), prefetch_factor=4)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
@@ -418,13 +467,20 @@ def main():
     batches = iter(loader)
     while step < args.steps:
         for _ in range(args.accumulate):
-            features, labels = next(batches)
-            labels = labels.to(device)
-            # The model puts the start-of-transcript token in front itself: drop the tokenizer's copy.
-            if (labels[:, 0] == model.config.decoder_start_token_id).all():
-                labels = labels[:, 1:]
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = model(input_features=features.to(device), labels=labels).loss / args.accumulate
+            batch = next(batches)
+            if len(batch) == 3:  # prompted: decoder inputs given explicitly
+                features, inputs, labels = batch
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    loss = model(input_features=features.to(device), decoder_input_ids=inputs.to(device),
+                                 labels=labels.to(device)).loss / args.accumulate
+            else:
+                features, labels = batch
+                labels = labels.to(device)
+                # The model puts the start-of-transcript token in front itself: drop the tokenizer's copy.
+                if (labels[:, 0] == model.config.decoder_start_token_id).all():
+                    labels = labels[:, 1:]
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    loss = model(input_features=features.to(device), labels=labels).loss / args.accumulate
             loss.backward()
             losses.append(loss.item() * args.accumulate)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
