@@ -220,7 +220,7 @@ def load_set(name):
     if name == "librispeech-test-other":
         return train.load_chapters("data/librispeech/all/test.other")
     if name == "mls-test":
-        return train.load_mls(glob.glob("data/mls/data/test-*.parquet"))
+        return train.load_mls(train.mls_shards("data/mls/data", "test"))
     raise SystemExit(f"unknown set {name}")
 
 
@@ -243,6 +243,7 @@ def main():
     parser.add_argument("--batch", type=int, default=32, help="pieces per GPU call (from all stretches)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
     parser.add_argument("--methods", default="nonlinear", help=",".join(METHODS))
+    parser.add_argument("--texts", help="also write each stretch's reference and transcript here (jsonl), for error analysis")
     args = parser.parse_args()
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     done = set()
@@ -318,6 +319,10 @@ def main():
                     m = jiwer.process_words(ref, hyp)
                     errors.append(m.substitutions + m.deletions + m.insertions)
                     words.append(m.hits + m.substitutions + m.deletions)
+                    if args.texts:
+                        with open(args.texts, "a") as f:
+                            f.write(json.dumps(dict(set=set_name, system=label, speed=speed, method=method, stretch=n,
+                                                    ref=ref, hyp=hyp)) + "\n")
                 low, high = bootstrap(errors, words, seed=args.seed)
                 row = dict(set=set_name, system=label, model=path, zoom=zoom or None, speed=speed, method=method, measured_speed=round(before / after, 3),
                            syllables_per_second=round(syll / (after / train.RATE), 2), articulation_rate=round(syll / max(talk, 1e-6), 2),

@@ -149,9 +149,20 @@ def load_mls(paths):
     reading order, so consecutive sentences join into passages as LibriSpeech chapters do."""
     chapters = defaultdict(list)
     for path in paths:
+        if path.endswith(".idx.json"):  # packed by pack_mls.py: audio memory-mapped, shared by all workers
+            audio = np.memmap(path[: -len(".idx.json")] + ".bin", dtype=np.uint8, mode="r")
+            for offset, length, text, speaker, book, original, begin in json.load(open(path)):
+                chapters[(speaker, book)].append(((original, begin), audio[offset: offset + length], text))
+            continue
         for row in pq.read_table(path, columns=["audio", "transcript", "speaker_id", "book_id", "original_path", "begin_time"]).to_pylist():
             chapters[(row["speaker_id"], row["book_id"])].append(((row["original_path"], row["begin_time"]), row["audio"]["bytes"], row["transcript"]))
     return [[(audio, text) for _, audio, text in sorted(rows, key=lambda r: r[0])] for rows in chapters.values()]
+
+
+def mls_shards(folder, split):
+    """A split's shards in folder: packed ones (pack_mls.py) if there are any, else the parquet files."""
+    packed = sorted(glob.glob(os.path.join(folder, f"{split}-*.idx.json")))
+    return packed or sorted(glob.glob(os.path.join(folder, f"{split}-*.parquet")))
 
 
 def decode(audio_bytes):
@@ -340,9 +351,9 @@ def main():
     valid = load_chapters(os.path.join(args.data, "validation.clean"))
     mls_test = []
     if args.mls:
-        mls_train = load_mls(sorted(glob.glob(os.path.join(args.mls, "train-*.parquet"))))
+        mls_train = load_mls(mls_shards(args.mls, "train"))
         # Monitored on MLS dev; MLS test is kept for the final evaluation (paper_eval.py), never looked at here.
-        mls_test = load_mls(glob.glob(os.path.join(args.mls, "dev-*.parquet")))
+        mls_test = load_mls(mls_shards(args.mls, "dev"))
         train += mls_train
         note(event="mls", train_chapters=len(mls_train), dev_chapters=len(mls_test))
     note(event="data", train_chapters=len(train), valid_chapters=len(valid))
