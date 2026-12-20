@@ -14,6 +14,7 @@ import json
 import math
 import os
 import random
+import re
 import time
 from collections import Counter, defaultdict
 
@@ -384,6 +385,9 @@ def main():
     parser.add_argument("--zoom", default="", help='zoom steps "speed:zoom:window,...", e.g. "6:2:400,10:3:266"; empty = none')
     parser.add_argument("--prompt-share", type=float, default=0.0,
                         help="share of examples whose decoder is prompted with the chapter's distinctive words")
+    parser.add_argument("--train-encoder-layers", type=int, default=0,
+                        help="train only the encoder front end and its first N layers; the rest is frozen and kept in "
+                             "bfloat16 (weight_diff.py: speed adaptation lives in the early encoder layers). 0 = train all")
     parser.add_argument("--mls", help="folder of parler-tts/mls_eng parquet (data/): train shards join training, test is scored")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -416,11 +420,22 @@ def main():
     device = "cuda"
     processor = WhisperProcessor.from_pretrained(args.model, language="en", task="transcribe")
     # Weights kept in float32 (small updates are not lost); the sums run in bfloat16 under autocast.
-    model = WhisperForConditionalGeneration.from_pretrained(args.model).to(device)
+    model = WhisperForConditionalGeneration.from_pretrained(args.model, dtype=torch.float32).to(device)  # turbo is stored in float16
     model.config.forced_decoder_ids = None
     model.generation_config.forced_decoder_ids = None
     model.gradient_checkpointing_enable()
     model.config.use_cache = False
+    if args.train_encoder_layers:
+        def trained(name):
+            m = re.match(r"model\.encoder\.layers\.(\d+)\.", name)
+            return name.startswith("model.encoder.conv") or bool(m and int(m.group(1)) < args.train_encoder_layers)
+        for name, p in model.named_parameters():
+            p.requires_grad = trained(name)
+            if not p.requires_grad:
+                p.data = p.data.to(torch.bfloat16)  # frozen: half the memory, and autocast runs in bfloat16 anyway
+        model.model.encoder.embed_positions.weight.data = model.model.encoder.embed_positions.weight.data.float()
+        note(event="frozen", trained_params=sum(p.numel() for p in model.parameters() if p.requires_grad),
+             all_params=sum(p.numel() for p in model.parameters()))
 
     books = load_books(args.books, skip={args.holdout}) if args.books else []
     held = None
@@ -437,6 +452,9 @@ def main():
     floor = {1: args.floor_1x, 2: args.floor_2x}
     best = {"score": -1.0}
 
+    def save(path):  # always float32 on disk, also when frozen layers are held in bfloat16
+        model.save_pretrained(path, state_dict={k: v.float() for k, v in model.state_dict().items()})
+
     def score_all(step):
         scores = evaluate(model, processor, eval_set, device)
         note(event="eval", step=step, words_right={str(k): round(v, 3) for k, v in scores.items()})
@@ -444,7 +462,7 @@ def main():
         fast = float(np.mean([v for k, v in scores.items() if k >= 4]))
         if step > 0 and keeps and fast > best["score"]:
             best["score"] = fast
-            model.save_pretrained(os.path.join(args.out, "best"))
+            save(os.path.join(args.out, "best"))
             processor.save_pretrained(os.path.join(args.out, "best"))
             note(event="best", step=step, fast_mean=round(fast, 3))
         elif step > 0 and not keeps:
@@ -460,7 +478,7 @@ def main():
                                prompt_share=args.prompt_share),
                         batch_size=args.batch, num_workers=args.workers,
                         collate_fn=lambda b: collate(b, processor.tokenizer.pad_token_id), prefetch_factor=4)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.01)
     warmup = 300
 
     def rate_at(step):
@@ -490,7 +508,7 @@ def main():
                     loss = model(input_features=features.to(device), labels=labels).loss / args.accumulate
             loss.backward()
             losses.append(loss.item() * args.accumulate)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
@@ -500,7 +518,7 @@ def main():
                  minutes=round((time.time() - started) / 60, 1))
         if step % args.eval_every == 0 or step == args.steps:
             score_all(step)
-            model.save_pretrained(os.path.join(args.out, "latest"))
+            save(os.path.join(args.out, "latest"))
             processor.save_pretrained(os.path.join(args.out, "latest"))
 
 
