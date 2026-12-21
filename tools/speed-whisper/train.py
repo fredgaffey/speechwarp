@@ -417,6 +417,8 @@ def main():
                              "while computing features with --zoom (e.g. none), so zoom and no-zoom see the same seconds")
     parser.add_argument("--mls", help="folder of parler-tts/mls_eng parquet (data/): train shards join training, test is scored")
     parser.add_argument("--window-mult", type=float, default=1.0, help="zoomed STFT window x this at the same hop")
+    parser.add_argument("--spans", default="", help='training speed spans "low:high:weight,...", replacing SPANS, '
+                                                    'e.g. to train past the top test speed')
     parser.add_argument("--transient-hold", type=float, default=0.0, help="speechwarp transient hold, seconds (needs the transient-hold build)")
     parser.add_argument("--transient-tension", type=float, default=0.5)
     parser.add_argument("--stop-at", type=int, default=0,
@@ -436,6 +438,8 @@ def main():
     global ZOOM_AT, MAX_WORDS, LENGTH_AT, WINDOW_MULT, SPEEDUP_OPTS
     ZOOM_AT = parse_zoom(args.zoom)
     WINDOW_MULT = args.window_mult
+    if args.spans:
+        SPANS[:] = [tuple(float(x) for x in span.split(":")) for span in args.spans.split(",")]
     if args.transient_hold > 0:
         SPEEDUP_OPTS = {"transient_hold": args.transient_hold, "transient_tension": args.transient_tension}
     LENGTH_AT = parse_zoom(args.length_as_zoom) if args.length_as_zoom else None
