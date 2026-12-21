@@ -102,7 +102,18 @@ class WindowedFeatureExtractor:
         return np.pad(audio, (0, self.n_samples - len(audio)))
 
 
+LENGTH_AT = None  # --length-as-zoom: piece lengths from this zoom spec, features from ZOOM_AT (control experiment)
+
+
 def max_seconds(speed):
+    if LENGTH_AT is not None:
+        global ZOOM_AT
+        saved, ZOOM_AT = ZOOM_AT, LENGTH_AT
+        try:
+            zoom = zoom_for(speed)[0]
+        finally:
+            ZOOM_AT = saved
+        return MAX_SECONDS * round(160 / zoom) / 160 if zoom != 1 else MAX_SECONDS
     zoom = zoom_for(speed)[0]
     return MAX_SECONDS * round(160 / zoom) / 160 if zoom != 1 else MAX_SECONDS
 
@@ -388,6 +399,9 @@ def main():
     parser.add_argument("--train-encoder-layers", type=int, default=0,
                         help="train only the encoder front end and its first N layers; the rest is frozen and kept in "
                              "bfloat16 (weight_diff.py: speed adaptation lives in the early encoder layers). 0 = train all")
+    parser.add_argument("--length-as-zoom", default="",
+                        help="control: cut training pieces to the length this zoom spec would allow (e.g. cont:3.33:400) "
+                             "while computing features with --zoom (e.g. none), so zoom and no-zoom see the same seconds")
     parser.add_argument("--mls", help="folder of parler-tts/mls_eng parquet (data/): train shards join training, test is scored")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -395,8 +409,9 @@ def main():
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     write_manifest(args)
-    global ZOOM_AT, MAX_WORDS
+    global ZOOM_AT, MAX_WORDS, LENGTH_AT
     ZOOM_AT = parse_zoom(args.zoom)
+    LENGTH_AT = parse_zoom(args.length_as_zoom) if args.length_as_zoom else None
     MAX_WORDS = args.max_words
     log = open(os.path.join(args.out, "log.jsonl"), "a")
 

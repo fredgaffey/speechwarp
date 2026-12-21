@@ -84,11 +84,15 @@ def main():
     parser.add_argument("--out", default="results/interp.json")
     parser.add_argument("--clips", type=int, default=48)
     parser.add_argument("--device", default="mps")
+    parser.add_argument("--standardize", action="store_true",
+                        help="scale every hidden dimension to unit variance (over all clips and bins, per layer) before "
+                             "comparing: tests whether a few outlier dimensions drive a layer's score")
+    parser.add_argument("--conditions", default="4,8,12", help="speeds to compare with 1x")
     parser.add_argument("--models", default="small=openai/whisper-small,rb-zoom=runs/rb-zoom/best,ra-nozoom=runs/ra-nozoom/best")
     args = parser.parse_args()
     audios = clips(args.clips)
     print(f"{len(audios)} clips of {CLIP_SECONDS:.0f} s", flush=True)
-    conditions = [(1, False)] + [(s, z) for s in (4, 8, 12) for z in (True, False)]
+    conditions = [(1, False)] + [(float(s) if "." in s else int(s), z) for s in args.conditions.split(",") for z in (True, False)]
     report = {"clips": len(audios), "bins": BINS, "models": {}}
     for spec in args.models.split(","):
         name, path = spec.split("=")
@@ -109,6 +113,9 @@ def main():
         # condition's overall offset) so only what differs between clips - what is being said - is compared.
         flat = {k: (v - v.mean(1, keepdims=True)).astype(np.float64).reshape(layers, -1, v.shape[-1])
                 for k, v in pooled.items()}
+        if args.standardize:
+            scale = {l: flat["1x"][l].std(0) + 1e-6 for l in range(layers)}
+            flat = {k: np.stack([v[l] / scale[l] for l in range(layers)]) for k, v in flat.items()}
         result = {"attention_span_seconds": spans}
         for key in flat:
             if key == "1x":
