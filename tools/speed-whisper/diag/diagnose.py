@@ -138,12 +138,14 @@ def main():
             proc, model = get(path)
             zoom, feat_speed, piece, beams = args.zoom, speed, 100.0 / speed, 1
             audio = fast
-            snap = probe.endswith("+snap")
-            if snap:
-                probe_core = probe[:-5]
-            else:
-                probe_core = probe
+            # A probe is "+"-joined parts, e.g. "zref3+beam5+snap": the first part is the main probe, "beam5" and
+            # "snap" (cuts at the quietest 10 ms near each boundary) may be added to any of them.
+            parts = probe.split("+")
+            snap = "snap" in parts
+            probe_core = parts[0]
             long_piece = False
+            if "beam5" in parts[1:]:
+                beams = 5
             if probe_core.startswith("zref"):
                 # "zref4" = continuous zoom with reference 4 (zoom k = speed/4); "zref4long" also lifts the
                 # 100/speed piece cap so the piece fills the zoomed input window
