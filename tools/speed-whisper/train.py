@@ -60,7 +60,19 @@ def parse_zoom(spec):
     return steps
 
 
+WINDOW_MULT = 1.0   # --window-mult: zoomed window = (400 / zoom) x this, at the same hop (grid experiments)
+SPEEDUP_OPTS = {}   # --transient-hold/--transient-tension: extra speechwarp options for the training speed-up
+
+
 def zoom_for(speed):
+    zoom, window, fft = _zoom_for(speed)
+    if zoom > 1 and WINDOW_MULT != 1.0:
+        window = int(round(window * WINDOW_MULT))
+        fft = max(fft, window)
+    return zoom, window, fft
+
+
+def _zoom_for(speed):
     if ZOOM_AT and ZOOM_AT[0][0] == "cont":
         _, reference, fft, slow = ZOOM_AT[0]
         if slow and speed < slow:
@@ -209,7 +221,7 @@ def make_example(chapter, speed, rng):
             break
     audio = np.concatenate(pieces)
     if speed != 1:
-        audio = speechwarp.speed_up(audio, RATE, speed=speed)
+        audio = speechwarp.speed_up(audio, RATE, speed=speed, **SPEEDUP_OPTS)
     audio = audio[: int(limit * RATE)]
     return audio, " ".join(words).lower()
 
@@ -240,7 +252,7 @@ def make_book_example(book, speed, rng):
     end = words[last][2] + 0.15
     samples = np.asarray(audio[int(start * RATE): int(end * RATE)], dtype=np.float32) / 32767
     if speed != 1:
-        samples = speechwarp.speed_up(samples, RATE, speed=speed)
+        samples = speechwarp.speed_up(samples, RATE, speed=speed, **SPEEDUP_OPTS)
     return samples[: int(max_seconds(speed) * RATE)], " ".join(w for w, _, _ in words[first:last + 1]).lower()
 
 
@@ -404,6 +416,11 @@ def main():
                         help="control: cut training pieces to the length this zoom spec would allow (e.g. cont:3.33:400) "
                              "while computing features with --zoom (e.g. none), so zoom and no-zoom see the same seconds")
     parser.add_argument("--mls", help="folder of parler-tts/mls_eng parquet (data/): train shards join training, test is scored")
+    parser.add_argument("--window-mult", type=float, default=1.0, help="zoomed STFT window x this at the same hop")
+    parser.add_argument("--transient-hold", type=float, default=0.0, help="speechwarp transient hold, seconds (needs the transient-hold build)")
+    parser.add_argument("--transient-tension", type=float, default=0.5)
+    parser.add_argument("--stop-at", type=int, default=0,
+                        help="pause after this many steps (checkpoint saved, no DONE): rerun with a larger value to continue the same run")
     parser.add_argument("--checkpoint-minutes", type=float, default=15,
                         help="save a resumable checkpoint (trained weights, optimizer, LR schedule, step, best score) this "
                              "often; rerunning the same command resumes from it (preemption, crash, reboot). 0 = never")
@@ -416,8 +433,11 @@ def main():
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     write_manifest(args)
-    global ZOOM_AT, MAX_WORDS, LENGTH_AT
+    global ZOOM_AT, MAX_WORDS, LENGTH_AT, WINDOW_MULT, SPEEDUP_OPTS
     ZOOM_AT = parse_zoom(args.zoom)
+    WINDOW_MULT = args.window_mult
+    if args.transient_hold > 0:
+        SPEEDUP_OPTS = {"transient_hold": args.transient_hold, "transient_tension": args.transient_tension}
     LENGTH_AT = parse_zoom(args.length_as_zoom) if args.length_as_zoom else None
     MAX_WORDS = args.max_words
     log = open(os.path.join(args.out, "log.jsonl"), "a")
@@ -548,7 +568,8 @@ def main():
     loader = DataLoader(SpedUp(train, processor, seed=args.seed + 1000003 * step, books=books, book_share=args.book_share if books else 0,
                                prompt_share=args.prompt_share),
                         batch_size=args.batch, num_workers=args.workers,
-                        collate_fn=lambda b: collate(b, processor.tokenizer.pad_token_id), prefetch_factor=4)
+                        collate_fn=lambda b: collate(b, processor.tokenizer.pad_token_id), prefetch_factor=4,
+                        multiprocessing_context="fork")  # Linux's default; also lets the Mac run it (spawn can't pickle)
     model.train()
     started, losses, last_ckpt = time.time(), [], time.time()
     batches = iter(loader)
@@ -587,6 +608,11 @@ def main():
             checkpoint()
             model.train()
             last_ckpt = time.time()
+        if args.stop_at and step >= args.stop_at and step < args.steps:
+            model.eval()
+            checkpoint()
+            note(event="paused", step=step)
+            return
     open(os.path.join(args.out, "DONE"), "w").write(time.strftime("%Y-%m-%d %H:%M:%S\n"))
     shutil.rmtree(ckpt_dir, ignore_errors=True)  # finished: latest/ and best/ hold everything still needed
 
