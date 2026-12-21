@@ -125,6 +125,8 @@ def main():
     ap.add_argument("--out", default="results/diag.jsonl")
     ap.add_argument("--speeds", default="12,8")
     ap.add_argument("--chapters", type=int, default=40, help="stretches drawn from validation.clean")
+    ap.add_argument("--set", default="librispeech-validation",
+                    help="paper_eval set; a test set only for a final, already-chosen setup (e.g. the ROVER voters)")
     ap.add_argument("--probes", default="base,piece50,piece25,beam5,win2x,win0.5,noref,slow-wsola,slow-pv,slow-ref")
     ap.add_argument("--zoom", default="cont:3.33:400")
     ap.add_argument("--texts", help="write every stretch's reference and transcript here (jsonl)")
@@ -135,8 +137,8 @@ def main():
     if os.path.exists(args.out):
         done = {(r["model"], r["probe"], r["speed"]) for r in map(json.loads, open(args.out))}
 
-    items = paper_eval.stretches(paper_eval.load_set("librispeech-validation"), args.chapters, 0)
-    print(f"{len(items)} validation stretches", flush=True)
+    items = paper_eval.stretches(paper_eval.load_set(args.set), args.chapters, 0)
+    print(f"{len(items)} {args.set} stretches", flush=True)
     models = {}
 
     def get(path):
