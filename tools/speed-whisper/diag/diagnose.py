@@ -208,15 +208,34 @@ def main():
             step = int(piece * train.RATE)
             cut = [snap_cut(a, step) if snap else [a[i:i + step] for i in range(0, len(a), step)] for a in audio]
             heard = [[""] * len(c) for c in cut]
+            conf = [[None] * len(c) for c in cut]    # per piece: mean token log-prob and [(word, min token log-prob)]
             order = sorted(((n, i) for n, c in enumerate(cut) for i in range(len(c))), key=lambda t: len(cut[t[0]][t[1]]))
             batch = 32 if beams == 1 else 8
             for b in range(0, len(order), batch):
                 group = order[b:b + batch]
                 feats = train.features_for([cut[n][i] for n, i in group], feat_speed, proc, tensors="pt").to(device, dtype)
                 with torch.no_grad():
-                    ids = model.generate(feats, language="en", task="transcribe", max_new_tokens=440, num_beams=beams)
-                for (n, i), t in zip(group, proc.batch_decode(ids, skip_special_tokens=True)):
+                    out = model.generate(feats, language="en", task="transcribe", max_new_tokens=440, num_beams=beams,
+                                         return_dict_in_generate=True, output_scores=beams == 1)
+                ids = out.sequences
+                if beams == 1:
+                    lp = model.compute_transition_scores(ids, out.scores, normalize_logits=True).float().cpu().numpy()
+                    gen = ids[:, ids.shape[1] - lp.shape[1]:].cpu().numpy()
+                for k, ((n, i), t) in enumerate(zip(group, proc.batch_decode(ids, skip_special_tokens=True))):
                     heard[n][i] = t
+                    if beams == 1:
+                        words, toks = [], []
+                        for tok, l in zip(gen[k], lp[k]):
+                            if tok >= proc.tokenizer.eos_token_id:       # end of text, specials, timestamps
+                                continue
+                            piece_txt = proc.tokenizer.decode([int(tok)])
+                            if piece_txt.startswith(" ") or not words:
+                                words.append([piece_txt, float(l)])
+                            else:
+                                words[-1][0] += piece_txt; words[-1][1] = min(words[-1][1], float(l))
+                            toks.append(float(l))
+                        words = [[w, round(l, 3)] for raw, l in words for w in paper_eval.NORMALIZE(raw).split()]
+                        conf[n][i] = dict(lp=round(float(np.mean(toks)), 4) if toks else 0.0, words=words)
             train.zoom_for = original_zoom_for
             errors, words, loop_count = [], [], 0
             pos_err, pos_tot = np.zeros(10), np.zeros(10)
@@ -253,7 +272,8 @@ def main():
                 with open(args.texts, "a") as f:
                     for n, ref in enumerate(refs):
                         f.write(json.dumps(dict(probe=probe, speed=speed, stretch=n, ref=ref,
-                                                pieces=[paper_eval.NORMALIZE(t) for t in heard[n]])) + "\n")
+                                                pieces=[paper_eval.NORMALIZE(t) for t in heard[n]],
+                                                conf=conf[n])) + "\n")
             print(json.dumps(row), flush=True)
             with open(args.out, "a") as f:
                 f.write(json.dumps(row) + "\n")
