@@ -39,7 +39,8 @@ class Stream:
     """
 
     def __init__(self, sample_rate, channels=1, speed=1.0, nonlinear=1.0, *, pause_cap=0.0, keep_speed=True,
-                 speed_floor=0.0, rhythm_gap=0.0, rhythm_rate=5.0):
+                 speed_floor=0.0, rhythm_gap=0.0, rhythm_rate=5.0, transient_hold=0.0,
+                 transient_tension=0.5):
         """`sample_rate` is 4000 to 384000 and `channels` 1 to 32. The rest set the properties of those names."""
         sample_rate = int(sample_rate)
         channels = int(channels)
@@ -57,6 +58,8 @@ class Stream:
         self.speed_floor = speed_floor
         self.rhythm_gap = rhythm_gap
         self.rhythm_rate = rhythm_rate
+        _native.set_transient_hold(self._stream, _number("transient_hold", transient_hold))
+        _native.set_transient_tension(self._stream, _number("transient_tension", transient_tension))
 
     @property
     def sample_rate(self):
@@ -618,7 +621,8 @@ def score_words(reference, heard):
 def speed_up(samples, sample_rate, speed, nonlinear=1.0, **options):
     """Speed up a whole recording. Returns an array of the same type (float32 unless given int16).
 
-    `options` are the keyword arguments of Stream: pause_cap, keep_speed, speed_floor, rhythm_gap, rhythm_rate.
+    `options` are the keyword arguments of Stream: pause_cap, keep_speed, speed_floor, rhythm_gap, rhythm_rate,
+    transient_hold, transient_tension.
     """
     samples = np.asarray(samples)
     channels = 1 if samples.ndim == 1 else samples.shape[1]

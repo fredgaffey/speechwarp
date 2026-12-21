@@ -82,6 +82,8 @@ static PyObject* native_get_nonlinear(PyObject* self, PyObject* capsule) {
 OPTION(pause_cap, float, "f", PyFloat_FromDouble)
 OPTION(keep_speed, int, "p", PyBool_FromLong)
 OPTION(speed_floor, float, "f", PyFloat_FromDouble)
+OPTION(transient_hold, float, "f", PyFloat_FromDouble)
+OPTION(transient_tension, float, "f", PyFloat_FromDouble)
 OPTION(rhythm_gap, float, "f", PyFloat_FromDouble)
 OPTION(rhythm_rate, float, "f", PyFloat_FromDouble)
 
@@ -606,6 +608,10 @@ static PyMethodDef methods[] = {
     {"get_keep_speed", native_get_keep_speed, METH_O, NULL},
     {"set_speed_floor", native_set_speed_floor, METH_VARARGS, NULL},
     {"get_speed_floor", native_get_speed_floor, METH_O, NULL},
+    {"set_transient_hold", native_set_transient_hold, METH_VARARGS, NULL},
+    {"get_transient_hold", native_get_transient_hold, METH_O, NULL},
+    {"set_transient_tension", native_set_transient_tension, METH_VARARGS, NULL},
+    {"get_transient_tension", native_get_transient_tension, METH_O, NULL},
     {"set_rhythm_gap", native_set_rhythm_gap, METH_VARARGS, NULL},
     {"get_rhythm_gap", native_get_rhythm_gap, METH_O, NULL},
     {"set_rhythm_rate", native_set_rhythm_rate, METH_VARARGS, NULL},

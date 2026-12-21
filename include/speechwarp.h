@@ -130,6 +130,15 @@ SPEECHWARP_API int speechwarp_get_keep_speed(const speechwarp_stream* stream);
 SPEECHWARP_API void speechwarp_set_speed_floor(speechwarp_stream* stream, float fraction);
 SPEECHWARP_API float speechwarp_get_speed_floor(const speechwarp_stream* stream);
 
+/* Transient hold: every 10 ms block Speedy rates as tense (tension at least `transient_tension`: stop bursts,
+ * onsets, fast spectral change) plays for at least `seconds`, so brief sounds are not squeezed below what a
+ * listener or recogniser can resolve; the rest runs faster to keep the average speed. 0 turns it off (the
+ * default). Allowed: 0 to 0.01; e.g. 0.0025 holds a tense block to at most 4x. Tension: 0 to 1, default 0.5. */
+SPEECHWARP_API void speechwarp_set_transient_hold(speechwarp_stream* stream, float seconds);
+SPEECHWARP_API float speechwarp_get_transient_hold(const speechwarp_stream* stream);
+SPEECHWARP_API void speechwarp_set_transient_tension(speechwarp_stream* stream, float tension);
+SPEECHWARP_API float speechwarp_get_transient_tension(const speechwarp_stream* stream);
+
 /* Rhythm (Ghitza and Greenberg, 2009): put a short silence into the output at a regular rate, which at 3x
  * restored much of what compression alone lost. `seconds` is the length of each gap; 0 turns it off (the
  * default). Sensible values are 0.02 to 0.06. Allowed: 0, or 0.005 to 0.2. Each gap goes at the quietest point

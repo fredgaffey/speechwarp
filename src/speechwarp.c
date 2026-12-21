@@ -136,6 +136,8 @@ struct speechwarp_stream {
   float pause_cap;
   int keep_speed;
   float speed_floor;
+  float transient_hold;     /* seconds of output a tense 10 ms block must last at least; 0 = off */
+  float transient_tension;  /* Speedy tension from which a block counts as tense (a burst or onset) */
   /* The rules that follow the speed. A rule is on while its first number is above 0, and then it decides
    * pause_cap or speed_floor each time the speed changes. */
   float heard_pause;
@@ -502,7 +504,7 @@ static void limit_excess(speechwarp_stream* s) {
   if (s->excess > most) s->excess = most;
 }
 
-static float correct_speed(speechwarp_stream* s, float speed) {
+static float correct_speed(speechwarp_stream* s, float speed, float ceiling) {
   double target = s->speed;
   double gain = target * target / CORRECTION_TIME;
   double corrected = speed;
@@ -516,6 +518,9 @@ static float correct_speed(speechwarp_stream* s, float speed) {
   }
   if (corrected < SONIC_MIN_SPEED) corrected = SONIC_MIN_SPEED;
   if (corrected > SONIC_MAX_SPEED) corrected = SONIC_MAX_SPEED;
+  /* Transient hold: a tense block (stop burst, onset) plays no faster than `ceiling`, so it lasts at least
+   * transient_hold seconds; the excess this adds is paid back by the correction on the blocks that follow. */
+  if (ceiling > 0 && corrected > ceiling) corrected = ceiling < 1 ? 1 : ceiling;
 
   s->excess += (double)s->block / s->sample_rate * (1.0 / corrected - 1.0 / target);
   limit_excess(s);
@@ -590,7 +595,11 @@ static int pump(speechwarp_stream* s) {
           speed = s->speed_floor * s->speed;
         }
         speed = speed * s->nonlinear + s->speed * (1.0f - s->nonlinear);
-        if (!release(s, s->block, correct_speed(s, speed))) {
+        float ceiling = 0;
+        if (s->transient_hold > 0 && s->speed > 1 && tension >= s->transient_tension) {
+          ceiling = (float)s->block / s->sample_rate / s->transient_hold;
+        }
+        if (!release(s, s->block, correct_speed(s, speed, ceiling))) {
           return 0;
         }
         s->blocks_released++;
@@ -599,7 +608,7 @@ static int pump(speechwarp_stream* s) {
       if (s->hold_frames < s->block) {
         return 1;
       }
-      if (!release(s, s->block, keeping_speed(s) ? correct_speed(s, s->speed) : s->speed)) {
+      if (!release(s, s->block, keeping_speed(s) ? correct_speed(s, s->speed, 0) : s->speed)) {
         return 0;
       }
     }
@@ -967,6 +976,7 @@ speechwarp_stream* speechwarp_create(int sample_rate, int channels) {
   s->blend_from = 1;
   s->blend_full = 1;
   s->rhythm_rate = DEFAULT_RHYTHM_RATE;
+  s->transient_tension = 0.5f;
   if (!create_engines(s)) {
     free(s);
     return NULL;
@@ -1178,6 +1188,24 @@ float speechwarp_get_floor_blend_from(const speechwarp_stream* stream) { return 
 float speechwarp_get_floor_blend_full(const speechwarp_stream* stream) { return stream ? stream->blend_full : 0; }
 
 float speechwarp_get_speed_floor(const speechwarp_stream* stream) { return stream ? stream->speed_floor : 0; }
+
+void speechwarp_set_transient_hold(speechwarp_stream* stream, float seconds) {
+  if (!stream || seconds != seconds) return;
+  if (seconds < 0) seconds = 0;
+  if (seconds > 0.01f) seconds = 0.01f;
+  stream->transient_hold = seconds;
+}
+
+float speechwarp_get_transient_hold(const speechwarp_stream* stream) { return stream ? stream->transient_hold : 0; }
+
+void speechwarp_set_transient_tension(speechwarp_stream* stream, float tension) {
+  if (!stream || tension != tension) return;
+  if (tension < 0) tension = 0;
+  if (tension > 1) tension = 1;
+  stream->transient_tension = tension;
+}
+
+float speechwarp_get_transient_tension(const speechwarp_stream* stream) { return stream ? stream->transient_tension : 0; }
 
 void speechwarp_set_rhythm_gap(speechwarp_stream* stream, float seconds) {
   if (!stream || seconds != seconds) {
