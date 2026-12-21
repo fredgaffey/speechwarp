@@ -210,7 +210,7 @@ def main():
             heard = [[""] * len(c) for c in cut]
             conf = [[None] * len(c) for c in cut]    # per piece: mean token log-prob and [(word, min token log-prob)]
             order = sorted(((n, i) for n, c in enumerate(cut) for i in range(len(c))), key=lambda t: len(cut[t[0]][t[1]]))
-            batch = 32 if beams == 1 else 8
+            batch = 16 if beams == 1 else 8
             for b in range(0, len(order), batch):
                 group = order[b:b + batch]
                 feats = train.features_for([cut[n][i] for n, i in group], feat_speed, proc, tensors="pt").to(device, dtype)
@@ -219,8 +219,13 @@ def main():
                                          return_dict_in_generate=True, output_scores=beams == 1)
                 ids = out.sequences
                 if beams == 1:
-                    lp = model.compute_transition_scores(ids, out.scores, normalize_logits=True).float().cpu().numpy()
-                    gen = ids[:, ids.shape[1] - lp.shape[1]:].cpu().numpy()
+                    # log-prob of each chosen token, one step at a time (stacking all steps' vocab scores runs out of
+                    # GPU memory on an 8 GB card)
+                    start = ids.shape[1] - len(out.scores)
+                    lp = torch.stack([torch.log_softmax(sc.float(), -1).gather(1, ids[:, start + t, None])[:, 0]
+                                      for t, sc in enumerate(out.scores)], 1).cpu().numpy()
+                    gen = ids[:, start:].cpu().numpy()
+                    del out
                 for k, ((n, i), t) in enumerate(zip(group, proc.batch_decode(ids, skip_special_tokens=True))):
                     heard[n][i] = t
                     if beams == 1:
