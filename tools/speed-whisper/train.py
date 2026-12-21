@@ -337,7 +337,7 @@ def evaluate(model, processor, eval_set, device, batch=8):
     for i in range(0, len(eval_set), batch):
         part = eval_set[i:i + batch]
         features = torch.cat([features_for([a], speed, processor, tensors="pt") for speed, a, _ in part])
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.autocast("cuda" if torch.cuda.is_available() else "cpu", dtype=torch.bfloat16):
             ids = model.generate(features.to(device), language="en", task="transcribe", max_new_tokens=440)
         for (speed, _, text), out in zip(part, processor.batch_decode(ids, skip_special_tokens=True)):
             heard[speed].append((text, out))
@@ -439,7 +439,7 @@ def main():
         note(event="mls", train_chapters=len(mls_train), dev_chapters=len(mls_test))
     note(event="data", train_chapters=len(train), valid_chapters=len(valid))
 
-    device = "cuda"
+    device = "cuda" if torch.cuda.is_available() else "cpu"  # cpu: only for tests (CUDA_VISIBLE_DEVICES=)
     processor = WhisperProcessor.from_pretrained(args.model, language="en", task="transcribe")
     # Weights kept in float32 (small updates are not lost); the sums run in bfloat16 under autocast.
     model = WhisperForConditionalGeneration.from_pretrained(args.model, dtype=torch.float32).to(device)  # turbo is stored in float16
@@ -519,7 +519,9 @@ def main():
         step, best["score"], minutes_before = state["step"], state["best"], state["minutes"]
         for mod, s in (("random", state["rng"][0]), ("numpy", state["rng"][1])):
             (random.setstate if mod == "random" else np.random.set_state)(s)
-        torch.set_rng_state(state["rng"][2].cpu()); torch.cuda.set_rng_state(state["rng"][3].cpu())
+        torch.set_rng_state(state["rng"][2].cpu())
+        if state["rng"][3] is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state(state["rng"][3].cpu())
         del state
         note(event="resumed", step=step, best=round(best["score"], 4))
     else:
@@ -534,7 +536,8 @@ def main():
         torch.save({"weights": {n: p.detach() for n, p in model.named_parameters() if p.requires_grad},
                     "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "step": step,
                     "best": best["score"], "minutes": minutes_before + (time.time() - started) / 60,
-                    "rng": (random.getstate(), np.random.get_state(), torch.get_rng_state(), torch.cuda.get_rng_state())},
+                    "rng": (random.getstate(), np.random.get_state(), torch.get_rng_state(),
+                            torch.cuda.get_rng_state() if torch.cuda.is_available() else None)},
                    os.path.join(tmp, "state.pt"))
         shutil.rmtree(ckpt_dir, ignore_errors=True)
         os.rename(tmp, ckpt_dir)
@@ -554,7 +557,7 @@ def main():
             batch = next(batches)
             if len(batch) == 3:  # prompted: decoder inputs given explicitly
                 features, inputs, labels = batch
-                with torch.autocast("cuda", dtype=torch.bfloat16):
+                with torch.autocast("cuda" if torch.cuda.is_available() else "cpu", dtype=torch.bfloat16):
                     loss = model(input_features=features.to(device), decoder_input_ids=inputs.to(device),
                                  labels=labels.to(device)).loss / args.accumulate
             else:
@@ -563,7 +566,7 @@ def main():
                 # The model puts the start-of-transcript token in front itself: drop the tokenizer's copy.
                 if (labels[:, 0] == model.config.decoder_start_token_id).all():
                     labels = labels[:, 1:]
-                with torch.autocast("cuda", dtype=torch.bfloat16):
+                with torch.autocast("cuda" if torch.cuda.is_available() else "cpu", dtype=torch.bfloat16):
                     loss = model(input_features=features.to(device), labels=labels).loss / args.accumulate
             loss.backward()
             losses.append(loss.item() * args.accumulate)
