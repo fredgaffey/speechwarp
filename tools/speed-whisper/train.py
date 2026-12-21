@@ -15,6 +15,7 @@ import math
 import os
 import random
 import re
+import shutil
 import time
 from collections import Counter, defaultdict
 
@@ -403,8 +404,14 @@ def main():
                         help="control: cut training pieces to the length this zoom spec would allow (e.g. cont:3.33:400) "
                              "while computing features with --zoom (e.g. none), so zoom and no-zoom see the same seconds")
     parser.add_argument("--mls", help="folder of parler-tts/mls_eng parquet (data/): train shards join training, test is scored")
+    parser.add_argument("--checkpoint-minutes", type=float, default=15,
+                        help="save a resumable checkpoint (trained weights, optimizer, LR schedule, step, best score) this "
+                             "often; rerunning the same command resumes from it (preemption, crash, reboot). 0 = never")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
+    if os.path.exists(os.path.join(args.out, "DONE")):
+        print(f"{args.out} already finished (DONE); nothing to do", flush=True)
+        return
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -487,13 +494,8 @@ def main():
         if mls_eval:
             note(event="eval_mls_dev", step=step, words_right={str(k): round(v, 3) for k, v in evaluate(model, processor, mls_eval, device).items()})
 
-    score_all(0)
-
-    loader = DataLoader(SpedUp(train, processor, seed=args.seed, books=books, book_share=args.book_share if books else 0,
-                               prompt_share=args.prompt_share),
-                        batch_size=args.batch, num_workers=args.workers,
-                        collate_fn=lambda b: collate(b, processor.tokenizer.pad_token_id), prefetch_factor=4)
-    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.01)
+    trained = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trained, lr=args.lr, weight_decay=0.01)
     warmup = 300
 
     def rate_at(step):
@@ -502,8 +504,50 @@ def main():
         return 0.5 * (1 + math.cos(math.pi * (step - warmup) / max(1, args.steps - warmup)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, rate_at)
+    ckpt_dir = os.path.join(args.out, "checkpoint")
+    step, minutes_before = 0, 0.0
+    if os.path.exists(os.path.join(ckpt_dir, "state.pt")):
+        state = torch.load(os.path.join(ckpt_dir, "state.pt"), map_location=device, weights_only=False)
+        missing = set(state["weights"]) - {n for n, _ in model.named_parameters()}
+        assert not missing, f"checkpoint has unknown weights: {sorted(missing)[:3]}"
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if name in state["weights"]:
+                    p.copy_(state["weights"][name])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        step, best["score"], minutes_before = state["step"], state["best"], state["minutes"]
+        for mod, s in (("random", state["rng"][0]), ("numpy", state["rng"][1])):
+            (random.setstate if mod == "random" else np.random.set_state)(s)
+        torch.set_rng_state(state["rng"][2].cpu()); torch.cuda.set_rng_state(state["rng"][3].cpu())
+        del state
+        note(event="resumed", step=step, best=round(best["score"], 4))
+    else:
+        score_all(0)
+
+    def checkpoint():
+        """Only the trained weights (frozen ones are the pretrained model's), written to a temp dir then renamed, so a
+        kill mid-save leaves the previous checkpoint intact."""
+        tmp = ckpt_dir + ".tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        torch.save({"weights": {n: p.detach() for n, p in model.named_parameters() if p.requires_grad},
+                    "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "step": step,
+                    "best": best["score"], "minutes": minutes_before + (time.time() - started) / 60,
+                    "rng": (random.getstate(), np.random.get_state(), torch.get_rng_state(), torch.cuda.get_rng_state())},
+                   os.path.join(tmp, "state.pt"))
+        shutil.rmtree(ckpt_dir, ignore_errors=True)
+        os.rename(tmp, ckpt_dir)
+        note(event="checkpoint", step=step)
+
+    # A resumed run draws a fresh data stream (seed shifted by the step reached), so it does not replay the batches
+    # it already trained on; the stream is still determined by seed and resume step alone.
+    loader = DataLoader(SpedUp(train, processor, seed=args.seed + 1000003 * step, books=books, book_share=args.book_share if books else 0,
+                               prompt_share=args.prompt_share),
+                        batch_size=args.batch, num_workers=args.workers,
+                        collate_fn=lambda b: collate(b, processor.tokenizer.pad_token_id), prefetch_factor=4)
     model.train()
-    step, started, losses = 0, time.time(), []
+    started, losses, last_ckpt = time.time(), [], time.time()
     batches = iter(loader)
     while step < args.steps:
         for _ in range(args.accumulate):
@@ -530,11 +574,18 @@ def main():
         step += 1
         if step % 50 == 0:
             note(event="train", step=step, loss=round(float(np.mean(losses[-100:])), 4), lr=scheduler.get_last_lr()[0],
-                 minutes=round((time.time() - started) / 60, 1))
+                 minutes=round(minutes_before + (time.time() - started) / 60, 1))
         if step % args.eval_every == 0 or step == args.steps:
             score_all(step)
             save(os.path.join(args.out, "latest"))
             processor.save_pretrained(os.path.join(args.out, "latest"))
+        if args.checkpoint_minutes and step < args.steps and time.time() - last_ckpt >= 60 * args.checkpoint_minutes:
+            model.eval()  # no-op for the weights; keeps the checkpoint's view identical to eval-time saves
+            checkpoint()
+            model.train()
+            last_ckpt = time.time()
+    open(os.path.join(args.out, "DONE"), "w").write(time.strftime("%Y-%m-%d %H:%M:%S\n"))
+    shutil.rmtree(ckpt_dir, ignore_errors=True)  # finished: latest/ and best/ hold everything still needed
 
 
 if __name__ == "__main__":
