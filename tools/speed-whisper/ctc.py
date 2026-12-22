@@ -56,21 +56,38 @@ def ids_text(ids):
 
 
 class CTCModel(torch.nn.Module):
-    def __init__(self, encoder, up=2):
+    """layers > 0 adds that many transformer blocks on the encoder frames before the 2x split (a stronger head);
+    frozen = the encoder is not trained (the head reads a seq2seq model's own encoder, so one encoder pass serves both
+    the CTC draft and the decoder, as spec.py needs)."""
+
+    def __init__(self, encoder, up=2, layers=0, frozen=False):
         super().__init__()
         self.encoder = encoder
         d = encoder.config.d_model
-        self.up = up
+        self.up, self.layers, self.frozen = up, layers, frozen
+        if layers:
+            block = torch.nn.TransformerEncoderLayer(d, nhead=d // 64, dim_feedforward=2 * d, dropout=0.1,
+                                                     activation="gelu", batch_first=True, norm_first=True)
+            self.blocks = torch.nn.TransformerEncoder(block, layers, enable_nested_tensor=False)
         self.norm = torch.nn.LayerNorm(d)
         self.expand = torch.nn.Linear(d, up * d)
         self.out = torch.nn.Linear(d, len(CHARS) + 1)
 
-    def forward(self, features):
-        h = self.encoder(features).last_hidden_state                 # [B, 1500, d]
+    def head(self, h):
+        if self.layers:
+            h = self.blocks(h)
         h = self.expand(self.norm(h))                                 # [B, 1500, up*d]
         B, T, _ = h.shape
         h = F.gelu(h.view(B, T * self.up, -1))
         return self.out(h)                                            # [B, 3000, classes]
+
+    def forward(self, features):
+        if self.frozen:
+            with torch.no_grad():
+                h = self.encoder(features).last_hidden_state
+        else:
+            h = self.encoder(features).last_hidden_state              # [B, 1500, d]
+        return self.head(h)
 
 
 def frames_for(n_samples, speed):
@@ -79,14 +96,18 @@ def frames_for(n_samples, speed):
     return min(3000, int(np.ceil(n_samples / hop)))
 
 
-def load(path, device, training=False):
+def load(path, device, training=False, layers=0, frozen=False):
     proc = WhisperProcessor.from_pretrained(os.path.join(path, "whisper") if os.path.isdir(os.path.join(path, "whisper")) else path)
     base = WhisperForConditionalGeneration.from_pretrained(
         os.path.join(path, "whisper") if os.path.isdir(os.path.join(path, "whisper")) else path, dtype=torch.float32)
     if training:
         base.gradient_checkpointing_enable()          # set up on the full model, so the encoder layers checkpoint
         base.config.use_cache = False
-    model = CTCModel(base.model.encoder)
+    cfg = os.path.join(path, "ctc_config.json")
+    if os.path.exists(cfg):
+        c = json.load(open(cfg)); layers, frozen = c.get("layers", 0), c.get("frozen", False)
+    model = CTCModel(base.model.encoder, layers=layers, frozen=frozen)
+    model.base = [base]                                               # (list: not a registered submodule) full model
     head = os.path.join(path, "ctc_head.pt")
     if os.path.exists(head):
         model.load_state_dict(torch.load(head, map_location="cpu"), strict=False)
@@ -100,6 +121,7 @@ def save(model, proc, init, path):
     base.save_pretrained(os.path.join(path, "whisper"))
     proc.save_pretrained(os.path.join(path, "whisper"))
     torch.save({k: v for k, v in model.state_dict().items() if not k.startswith("encoder.")}, os.path.join(path, "ctc_head.pt"))
+    json.dump(dict(layers=model.layers, frozen=model.frozen), open(os.path.join(path, "ctc_config.json"), "w"))
 
 
 class Examples(torch.utils.data.IterableDataset):
@@ -186,7 +208,7 @@ def cmd_train(args):
     valid = paper_eval.stretches(paper_eval.load_set("librispeech-validation"), args.eval_chapters, 0)
     note(event="data", chapters=len(chapters), eval_stretches=len(valid))
 
-    proc, model = load(args.init, device, training=True)
+    proc, model = load(args.init, device, training=not args.freeze_encoder, layers=args.head_layers, frozen=args.freeze_encoder)
     head = [p for n, p in model.named_parameters() if not n.startswith("encoder.")]
     enc = [p for n, p in model.named_parameters() if n.startswith("encoder.")]
     opt = torch.optim.AdamW([{"params": enc, "lr": args.lr_encoder}, {"params": head, "lr": args.lr_head}], weight_decay=0.01)
@@ -215,7 +237,7 @@ def cmd_train(args):
         note(event="eval", step=0, **{str(k): v for k, v in evaluate(model, proc, valid, args.eval_speeds, device).items()})
     while step < args.steps:
         for p in enc:
-            p.requires_grad = step >= args.head_only_steps
+            p.requires_grad = step >= args.head_only_steps and not args.freeze_encoder
         opt.zero_grad(set_to_none=True)
         total = 0.0
         for _ in range(args.accumulate):
@@ -271,6 +293,7 @@ def main():
     t.add_argument("--warmup", type=int, default=300); t.add_argument("--head-only-steps", type=int, default=300)
     t.add_argument("--max-words", type=int, default=320); t.add_argument("--seed", type=int, default=0)
     t.add_argument("--workers", type=int, default=4)
+    t.add_argument("--head-layers", type=int, default=0); t.add_argument("--freeze-encoder", action="store_true")
     t.add_argument("--eval-every", type=int, default=500); t.add_argument("--eval-chapters", type=int, default=12)
     t.add_argument("--eval-speeds", default="1,8,12", type=lambda s: [float(x) for x in s.split(",")])
     e = sub.add_parser("eval")
