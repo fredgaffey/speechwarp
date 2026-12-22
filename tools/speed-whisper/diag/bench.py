@@ -46,14 +46,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="results/bench.jsonl")
     ap.add_argument("--chapters", type=int, default=20)
+    ap.add_argument("--config", action="append", default=[],
+                    help='"name|model path|speed|zoom ref or spec (cont:...)|beams|snap(0/1)", repeatable; replaces CONFIGS')
     args = ap.parse_args()
+    configs = [(n, m, float(sp), r, int(b), sn == "1") for n, m, sp, r, b, sn in (c.split("|") for c in args.config)] \
+        or CONFIGS
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
     items = paper_eval.stretches(paper_eval.load_set("librispeech-validation"), args.chapters, 0)
     hours = sum(len(a) for a, _, _ in items) / train.RATE / 3600
     print(f"{len(items)} stretches, {hours * 60:.1f} min of original speech; {torch.cuda.get_device_name(0)}", flush=True)
     loaded = {}
-    for name, path, speed, ref, beams, snap in CONFIGS:
+    for name, path, speed, ref, beams, snap in configs:
         if path not in loaded:
             loaded.clear(); torch.cuda.empty_cache()
             loaded[path] = (WhisperProcessor.from_pretrained(path),
@@ -62,9 +66,10 @@ def main():
         t0 = time.perf_counter()
         fast = [paper_eval.speed_up(a, speed, "nonlinear") if speed != 1 else a for a, _, _ in items]
         t_speedup = time.perf_counter() - t0
-        train.ZOOM_AT = train.parse_zoom(f"cont:{ref}:400" if ref else "")
+        train.ZOOM_AT = train.parse_zoom(ref if str(ref).startswith("cont:") else f"cont:{ref}:400" if ref else "")
         train._extractors.clear()
-        piece = min(100.0 / speed, train.max_seconds(speed)) if ref else min(100.0 / speed, 28.0)
+        zoomed = bool(ref) and train.zoom_for(speed)[0] != 1
+        piece = min(100.0 / speed, train.max_seconds(speed)) if zoomed else min(100.0 / speed, 28.0)
         step = int(piece * train.RATE)
         cuts = [c for a in fast for c in (snap_cut(a, step) if snap else [a[i:i + step] for i in range(0, len(a), step)])]
         cuts.sort(key=len)

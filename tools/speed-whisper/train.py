@@ -419,6 +419,10 @@ def main():
     parser.add_argument("--train-encoder-layers", type=int, default=0,
                         help="train only the encoder front end and its first N layers; the rest is frozen and kept in "
                              "bfloat16 (weight_diff.py: speed adaptation lives in the early encoder layers). 0 = train all")
+    parser.add_argument("--decoder-layers", type=int, default=0,
+                        help="keep only N decoder layers, evenly spaced, first and last always (distil-whisper style "
+                             "shallow decoder: the decoder is most of the GPU time); 0 = keep all")
+    parser.add_argument("--freeze-encoder", action="store_true", help="train the decoder only (encoder kept as loaded)")
     parser.add_argument("--length-as-zoom", default="",
                         help="control: cut training pieces to the length this zoom spec would allow (e.g. cont:3.33:400) "
                              "while computing features with --zoom (e.g. none), so zoom and no-zoom see the same seconds")
@@ -476,10 +480,23 @@ def main():
     model = WhisperForConditionalGeneration.from_pretrained(args.model, dtype=torch.float32).to(device)  # turbo is stored in float16
     model.config.forced_decoder_ids = None
     model.generation_config.forced_decoder_ids = None
+    if args.decoder_layers:
+        n = len(model.model.decoder.layers)
+        keep = [n - 1] if args.decoder_layers == 1 else sorted({round(i * (n - 1) / (args.decoder_layers - 1))
+                                                                 for i in range(args.decoder_layers)})
+        model.model.decoder.layers = torch.nn.ModuleList([model.model.decoder.layers[i] for i in keep])
+        for j, layer in enumerate(model.model.decoder.layers):   # cache slots are indexed by layer
+            for att in (layer.self_attn, layer.encoder_attn):
+                if hasattr(att, "layer_idx"):
+                    att.layer_idx = j
+        model.config.decoder_layers = len(keep)
+        note(event="decoder-layers", kept=keep, of=n)
     model.gradient_checkpointing_enable()
     model.config.use_cache = False
-    if args.train_encoder_layers:
+    if args.train_encoder_layers or args.freeze_encoder:
         def trained(name):
+            if args.freeze_encoder:
+                return not name.startswith("model.encoder.")
             m = re.match(r"model\.encoder\.layers\.(\d+)\.", name)
             return name.startswith("model.encoder.conv") or bool(m and int(m.group(1)) < args.train_encoder_layers)
         for name, p in model.named_parameters():

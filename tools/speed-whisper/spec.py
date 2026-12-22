@@ -115,6 +115,8 @@ def spec_decode(model, tok, enc, drafts, max_len=440):
     rounds = run_tokens = 0
     while not all(s.done for s in seqs) and rounds < max_len:
         rounds += 1
+        for s in seqs:
+            s.active = getattr(s, "active", 0) + (not s.done)
         props = [prompt + (s.proposal() if not s.done else s.acc + [eot]) for s in seqs]
         props = [p[:P + max_len] for p in props]
         L = max(len(p) for p in props)
@@ -155,6 +157,7 @@ def spec_decode(model, tok, enc, drafts, max_len=440):
         if keep < L:
             cache.self_attention_cache.crop(keep - L)          # transformers 5: negative = drop that many from the end
         cached = keep
+    spec_decode.last = [getattr(s, "active", 0) for s in seqs]       # rounds each sequence was unfinished
     return [s.acc for s in seqs], rounds, run_tokens
 
 
@@ -168,6 +171,7 @@ def main():
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--no-greedy", action="store_true", help="skip the plain generate() comparison")
     ap.add_argument("--out", default="results/spec.jsonl")
+    ap.add_argument("--dump", help="jsonl of every piece: draft, spec and greedy text, rounds it was active")
     args = ap.parse_args()
     device = "cuda"
     train.ZOOM_AT = train.parse_zoom(args.zoom)
@@ -223,6 +227,12 @@ def main():
                 t["encoder"] += t1 - t0; t["ctc"] += t2 - t1; t["spec"] += t3 - t2; t["greedy"] += t4 - t3
                 rounds += r; tokens_run += n; tokens_out += sum(len(x) for x in toks)
                 for j, i in enumerate(g):
+                    if args.dump:
+                        with open(args.dump, "a") as f:
+                            f.write(json.dumps(dict(speed=speed, piece=i, rounds=spec_decode.last[j], tokens=len(toks[j]),
+                                                    draft=drafts[j], spec=tok.decode(toks[j], skip_special_tokens=True),
+                                                    greedy=None if args.no_greedy else tok.decode(ids[j], skip_special_tokens=True),
+                                                    acc_ids=[int(x) for x in toks[j][:12]])) + "\n")
                     spec_txt[i] = tok.decode(toks[j], skip_special_tokens=True)
                     ctc_txt[i] = drafts[j]
                     if not args.no_greedy:
