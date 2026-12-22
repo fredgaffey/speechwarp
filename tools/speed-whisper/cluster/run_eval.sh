@@ -35,15 +35,20 @@ M="$C/models/${MODEL_TAR%.tar}"
 if [ -e "$C/$MODEL_TAR.new" ] || [ ! -d "$M/latest" ]; then
   rm -rf "$M"; mkdir -p "$M"; tar -C "$M" -xf "$C/$MODEL_TAR"; rm -f "$C/$MODEL_TAR.new"; fi
 V="$C/venv-$(uname -s)-$(uname -m)"
-if [ ! -f "$V/ready" ]; then
+if [ ! -f "$V/ready" ] || ! "$V/bin/python" -c "import torch, speechwarp" 2>/dev/null; then
   rm -rf "$V"
   if [ "$(uname -s)" = Linux ]; then   # reuse the laptops' shared CPU torch
-    python3 -m venv --system-site-packages "$V"
+    B=/opt/lb/venv/bin/python3; [ -x "$B" ] || B=python3
+    "$B" -m venv "$V"
+    sp=$("$V/bin/python" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+    shared=$("$B" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+    [ "$shared" != "$sp" ] && echo "$shared" > "$sp/lb-shared.pth"   # after our own packages on sys.path
     "$V/bin/pip" install -q "transformers==5.27.1" jiwer pyarrow soundfile "$C/speechwarp-0.3.7.tar.gz"
   else
     uv venv -q -p 3.12 "$V"
     uv pip install -q -p "$V/bin/python" torch "transformers==5.27.1" jiwer pyarrow soundfile scipy numpy "$C/speechwarp-0.3.7.tar.gz"
   fi
+  "$V/bin/python" -c "import torch, transformers, jiwer, pyarrow, soundfile, speechwarp" >&2
   touch "$V/ready"
 fi
 rm -rf "$C/lock"; trap - EXIT
