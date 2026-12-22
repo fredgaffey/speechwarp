@@ -145,6 +145,9 @@ def main():
 
     processor = WhisperProcessor.from_pretrained(args.model)
     model = WhisperForConditionalGeneration.from_pretrained(args.model, torch_dtype=torch.float16).to(device).eval()
+    global LAYERS
+    depth = model.config.encoder_layers                      # 12 for small, 32 for large-v3/turbo
+    LAYERS = sorted({round(i * depth / 6) for i in range(7)})
     results = {"conditions": {}, "phones": PHONES}
     feats_by_cond = {}
     for cond in args.conditions.split(","):
@@ -221,9 +224,9 @@ def main():
         base = "1@cont:3.33:400"
         if cond != base and base in feats_by_cond:
             Xb, yb, _ = feats_by_cond[base]
-            r["transfer_from_1x"] = {l: round(float((fit(Xb[l], yb)(X[l]) == y).mean()), 3) for l in (4, 8, 12)}
+            r["transfer_from_1x"] = {l: round(float((fit(Xb[l], yb)(X[l]) == y).mean()), 3) for l in (LAYERS[2], LAYERS[4], LAYERS[6])}
         print(cond, json.dumps({l: v["phone_acc"] for l, v in r["layers"].items()}),
-              "manner@12", r["layers"][12]["by_manner"], "transfer", r.get("transfer_from_1x"), flush=True)
+              "manner@last", r["layers"][LAYERS[-1]]["by_manner"], "transfer", r.get("transfer_from_1x"), flush=True)
     results["chance_majority"] = round(float(np.bincount(feats_by_cond[next(iter(feats_by_cond))][1]).max() /
                                              len(feats_by_cond[next(iter(feats_by_cond))][1])), 3)
     json.dump(results, open(args.out, "w"), indent=1)
