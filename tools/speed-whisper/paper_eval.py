@@ -253,10 +253,11 @@ def main():
     parser.add_argument("--chapters", type=int, default=40)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--batch", type=int, default=32, help="pieces per GPU call (from all stretches)")
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     parser.add_argument("--methods", default="nonlinear", help=",".join(METHODS))
     parser.add_argument("--texts", help="also write each stretch's reference and transcript here (jsonl), for error analysis")
     args = parser.parse_args()
+    dtype = torch.float32 if args.device == "cpu" else torch.float16   # CPU half precision is slow and unsupported in places
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     done = set()
     if os.path.exists(args.out):
@@ -276,7 +277,7 @@ def main():
         path, _, zoom = spec.partition("@")
         train.ZOOM_AT = train.parse_zoom(zoom)
         processor = WhisperProcessor.from_pretrained(path)
-        model = WhisperForConditionalGeneration.from_pretrained(path, torch_dtype=torch.float16).to(args.device).eval()
+        model = WhisperForConditionalGeneration.from_pretrained(path, torch_dtype=dtype).to(args.device).eval()
         normalize = NORMALIZE  # the same for every system
         for set_name, items in data.items():
             for method, speed in [(m, sp) for m in args.methods.split(",") for sp in speeds]:
@@ -305,7 +306,7 @@ def main():
                     # the decoder can use the story so far, as a listener does. Same audio, no extra pieces.
                     for n, pieces in enumerate(cut):
                         for i, one in enumerate(pieces):
-                            features = train.features_for([one], speed, processor, tensors="pt").to(args.device, torch.float16)
+                            features = train.features_for([one], speed, processor, tensors="pt").to(args.device, dtype)
                             so_far = " ".join(heard[n][:i])[-200:].strip() if context else ""
                             if vocab and chosen[n][2]:
                                 so_far = (chosen[n][2] + ". " + so_far).strip()
@@ -325,7 +326,7 @@ def main():
                                    key=lambda ni: len(cut[ni[0]][ni[1]]))
                     for b in range(0, len(order), args.batch):
                         group = order[b:b + args.batch]
-                        features = train.features_for([cut[n][i] for n, i in group], speed, processor, tensors="pt").to(args.device, torch.float16)
+                        features = train.features_for([cut[n][i] for n, i in group], speed, processor, tensors="pt").to(args.device, dtype)
                         with torch.no_grad():
                             ids = model.generate(features, language="en", task="transcribe", max_new_tokens=440)
                         generated += int((ids != processor.tokenizer.pad_token_id).sum())
