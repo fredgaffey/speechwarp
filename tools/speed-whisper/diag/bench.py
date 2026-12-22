@@ -11,6 +11,8 @@ word piece whatever the speed, so its bill per hour of speech does not fall with
 GPU parts are timed with cuda synchronize; a warm-up batch runs first and is not counted.
 """
 import argparse
+
+import jiwer
 import json
 import os
 import sys
@@ -48,7 +50,11 @@ def main():
     ap.add_argument("--chapters", type=int, default=20)
     ap.add_argument("--config", action="append", default=[],
                     help='"name|model path|speed|zoom ref or spec (cont:...)|beams|snap(0/1)", repeatable; replaces CONFIGS')
+    ap.add_argument("--decode", default="eager", choices=["eager", "static", "compile"],
+                    help="eager: dynamic KV cache (the default so far); static: preallocated cache, no compile; "
+                         "compile: static cache + transformers' auto torch.compile (CUDA graphs) of the decoder step")
     args = ap.parse_args()
+    gen_extra = {} if args.decode == "eager" else dict(cache_implementation="static", disable_compile=args.decode == "static")
     configs = [(n, m, float(sp), r, int(b), sn == "1") for n, m, sp, r, b, sn in (c.split("|") for c in args.config)] \
         or CONFIGS
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -71,14 +77,19 @@ def main():
         zoomed = bool(ref) and train.zoom_for(speed)[0] != 1
         piece = min(100.0 / speed, train.max_seconds(speed)) if zoomed else min(100.0 / speed, 28.0)
         step = int(piece * train.RATE)
-        cuts = [c for a in fast for c in (snap_cut(a, step) if snap else [a[i:i + step] for i in range(0, len(a), step)])]
-        cuts.sort(key=len)
+        cuts = [(n, c) for n, a in enumerate(fast)
+                for c in (snap_cut(a, step) if snap else [a[i:i + step] for i in range(0, len(a), step)])]
+        order = sorted(range(len(cuts)), key=lambda i: len(cuts[i][1]))   # length-sorted batches; texts put back after
+        texts = [None] * len(cuts)
         batch = 32 if beams == 1 else 8
         t_feat = t_enc = t_gen = 0.0
         tokens = 0
         for warm in (True, False):
-            groups = [cuts[:batch]] if warm else [cuts[b:b + batch] for b in range(0, len(cuts), batch)]
-            for g in groups:
+            groups = [order[:batch]] if warm else [order[b:b + batch] for b in range(0, len(order), batch)]
+            for gi in groups:
+                real = len(gi)
+                gi = gi + [gi[-1]] * (batch - real)   # always full batches: a compiled step sees one shape
+                g = [cuts[i][1] for i in gi]
                 t0 = time.perf_counter()
                 feats = train.features_for(g, speed, proc, tensors="pt").to(device, dtype)
                 sync(); t1 = time.perf_counter()
@@ -86,14 +97,22 @@ def main():
                     model.model.encoder(feats)
                 sync(); t2 = time.perf_counter()
                 with torch.no_grad():
-                    ids = model.generate(feats, language="en", task="transcribe", max_new_tokens=440, num_beams=beams)
+                    ids = model.generate(feats, language="en", task="transcribe", max_new_tokens=440, num_beams=beams,
+                                         **gen_extra)
                 sync(); t3 = time.perf_counter()
                 if not warm:
                     t_feat += t1 - t0; t_enc += t2 - t1; t_gen += t3 - t2
+                    ids = ids[:real]
                     tokens += int((ids != proc.tokenizer.pad_token_id).sum())
+                    for i, t in zip(gi, proc.batch_decode(ids, skip_special_tokens=True)):
+                        texts[i] = t
         t_dec = max(0.0, t_gen - t_enc)
         gpu = t_gen
-        row = dict(config=name, model=path, speed=speed, zoom_ref=ref or None, beams=beams, snap=snap,
+        hyps = [paper_eval.NORMALIZE(" ".join(t for (n, _), t in zip(cuts, texts) if n == k)) or "x"
+                for k in range(len(items))]
+        m = jiwer.process_words([paper_eval.NORMALIZE(r) for _, r, _ in items], hyps)
+        wr = 1 - (m.substitutions + m.deletions + m.insertions) / (m.hits + m.substitutions + m.deletions)
+        row = dict(config=name, decode=args.decode, words_right=round(wr, 4), model=path, speed=speed, zoom_ref=ref or None, beams=beams, snap=snap,
                    piece_fast_s=round(piece, 2), piece_original_s=round(piece * speed, 1), pieces=len(cuts),
                    pieces_per_hour=round(len(cuts) / hours, 1), tokens_per_hour=round(tokens / hours),
                    per_hour_s={k: round(v / hours, 1) for k, v in
