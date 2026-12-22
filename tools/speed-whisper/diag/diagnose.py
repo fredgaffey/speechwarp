@@ -149,7 +149,13 @@ def main():
         return models[path]
 
     for speed in [float(s) for s in args.speeds.split(",")]:
-        fast = [paper_eval.speed_up(a, speed, "nonlinear") for a, _, _ in items]
+        if speed <= 20:
+            fast = [paper_eval.speed_up(a, speed, "nonlinear") for a, _, _ in items]
+        else:   # speechwarp stops at 20x: two passes of sqrt(speed) each (marked "chained" in the results)
+            fast = [paper_eval.speed_up(paper_eval.speed_up(a, speed ** 0.5, "nonlinear"), speed ** 0.5, "nonlinear")
+                    for a, _, _ in items]
+        measured = sum(len(a) for a, _, _ in items) / max(1, sum(len(f) for f in fast))
+        print(f"{speed}x: measured {measured:.2f}x", flush=True)
         refs = [paper_eval.NORMALIZE(r) for _, r, _ in items]
         for probe in args.probes.split(","):
             path = args.base if probe in ("slow-wsola", "slow-pv") else args.model
@@ -261,7 +267,7 @@ def main():
                     pos_err += pe; pos_tot += pt
                 rate = paper_eval.syllables(items[n][1]) / max(paper_eval.speech_seconds(items[n][0]), 1e-6)
                 per_stretch.append((rate, e / max(w, 1), m.deletions / max(w, 1), m.insertions / max(w, 1)))
-            row = dict(model=path, probe=probe, speed=speed, zoom=zoom or None, piece_seconds=round(piece, 2), beams=beams,
+            row = dict(model=path, probe=probe, speed=speed, measured_speed=round(measured, 2), chained=speed > 20, zoom=zoom or None, piece_seconds=round(piece, 2), beams=beams,
                        words_right=round(1 - sum(errors) / sum(words), 4), words=int(sum(words)), loops=loop_count,
                        seconds=round(time.time() - started, 1))
             arr = np.array(per_stretch)
