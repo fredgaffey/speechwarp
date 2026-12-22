@@ -28,6 +28,9 @@ import numpy as np
 import torch
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
+if os.environ.get("SW_TRAIN"):   # e.g. SW_TRAIN=train_grid: a newer trainer module (zoom cap) stands in for train
+    import importlib
+    sys.modules["train"] = importlib.import_module(os.environ["SW_TRAIN"])
 import paper_eval
 import train
 

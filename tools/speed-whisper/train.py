@@ -50,9 +50,13 @@ def parse_zoom(spec):
         # `fft`-point FFT). Below `reference`, Whisper's own features.
         # "cont:REF:FFT:SLOW" also zooms OUT below SLOWx (zoom = speed / SLOW < 1: longer hop and window), so
         # slowed-down speech reaches the encoder at about SLOWx. Without SLOW, speeds below 1x use Whisper's features.
+        # "cont:REF:FFT:SLOW:KMAX" (SLOW may be empty) caps the zoom at KMAX: past speed REF*KMAX the encoder hears
+        # speech faster than REF instead of the STFT window shrinking below 400/KMAX samples (the 1-32x sweep found the
+        # best zoom ~6-7 at every speed: the zoom follows the speed, the reference rises).
         parts = spec.split(":")
-        slow = float(parts[3]) if len(parts) > 3 else None
-        return [("cont", float(parts[1]), int(parts[2]), slow)]
+        slow = float(parts[3]) if len(parts) > 3 and parts[3] else None
+        kmax = float(parts[4]) if len(parts) > 4 and parts[4] else None
+        return [("cont", float(parts[1]), int(parts[2]), slow, kmax)]
     for step in filter(None, spec.split(",")):
         speed, zoom, window = step.split(":")
         window, _, fft = window.partition("/")
@@ -74,7 +78,8 @@ def zoom_for(speed):
 
 def _zoom_for(speed):
     if ZOOM_AT and ZOOM_AT[0][0] == "cont":
-        _, reference, fft, slow = ZOOM_AT[0]
+        _, reference, fft, slow, *rest = ZOOM_AT[0]
+        kmax = rest[0] if rest else None
         if slow and speed < slow:
             zoom = speed / slow                       # < 1: zoom out
             window = int(round(400 / zoom))
@@ -82,6 +87,8 @@ def _zoom_for(speed):
         if speed <= reference:
             return 1, 400, 400
         zoom = speed / reference
+        if kmax:
+            zoom = min(zoom, kmax)
         return zoom, int(round(400 / zoom)), fft
     step = [z for z in ZOOM_AT if speed >= z[0]][-1]
     return step[1], step[2], (step[3] if len(step) > 3 else step[2])
