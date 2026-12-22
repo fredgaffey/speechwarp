@@ -1,11 +1,12 @@
 #!/bin/bash
 # Machine-agnostic speed-asr evaluation for lb-sched (Linux CPU laptops, the Mac with MPS, or a CUDA box).
 # Inputs come from deb's share (Tailscale only) and are cached per machine in ~/work/speedasr-cache.
-# Usage: run_eval.sh MODEL_TAR NAME ZOOM SETS SPEEDS [CHAPTERS]   (model tar holds one folder, "latest")
+# Usage: run_eval.sh MODEL_TAR NAME ZOOM|none SETS SPEEDS [CHAPTERS]   (model tar holds one folder, "latest")
 # Results: lines starting "@@RESULT " on stdout (one paper_eval jsonl row each).
 set -euo pipefail
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
 MODEL_TAR=$1 NAME=$2 ZOOM=$3 SETS=$4 SPEEDS=$5 CHAPTERS=${6:-40}
+[ "$ZOOM" = none ] && ZOOM=""
 SRC=http://100.114.229.124:8765
 C=$HOME/work/speedasr-cache; mkdir -p "$C/data/librispeech/all" "$C/data/mls/data" "$C/models"
 HERE=$PWD
@@ -57,5 +58,5 @@ THREADS=${THREADS:-4}; export OMP_NUM_THREADS=$THREADS MKL_NUM_THREADS=$THREADS 
 echo "host $(hostname) $(uname -sm) threads $THREADS"
 "$V/bin/python" -c "import torch; print('device', 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu', torch.__version__)"
 "$V/bin/python" paper_eval.py --out out.jsonl --chapters "$CHAPTERS" --sets "$SETS" --speeds "$SPEEDS" \
-  --batch "${BATCH:-32}" --system "$NAME=$M/latest@$ZOOM"
+  --batch "${BATCH:-32}" --system "$NAME=$M/latest${ZOOM:+@$ZOOM}"
 sed 's/^/@@RESULT /' out.jsonl
