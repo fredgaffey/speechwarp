@@ -423,6 +423,10 @@ def main():
                         help="keep only N decoder layers, evenly spaced, first and last always (distil-whisper style "
                              "shallow decoder: the decoder is most of the GPU time); 0 = keep all")
     parser.add_argument("--freeze-encoder", action="store_true", help="train the decoder only (encoder kept as loaded)")
+    parser.add_argument("--teacher", help="distil from this model's decoder (same encoder: needs --freeze-encoder and "
+                                          "--model with the teacher's encoder); loss = (1-w) CE + w T^2 KL")
+    parser.add_argument("--kd-weight", type=float, default=0.8)
+    parser.add_argument("--kd-temp", type=float, default=2.0)
     parser.add_argument("--length-as-zoom", default="",
                         help="control: cut training pieces to the length this zoom spec would allow (e.g. cont:3.33:400) "
                              "while computing features with --zoom (e.g. none), so zoom and no-zoom see the same seconds")
@@ -506,6 +510,14 @@ def main():
         model.model.encoder.embed_positions.weight.data = model.model.encoder.embed_positions.weight.data.float()
         note(event="frozen", trained_params=sum(p.numel() for p in model.parameters() if p.requires_grad),
              all_params=sum(p.numel() for p in model.parameters()))
+
+    teacher = None
+    if args.teacher:
+        assert args.freeze_encoder, "--teacher shares the frozen encoder's output"
+        teacher = WhisperForConditionalGeneration.from_pretrained(args.teacher, dtype=torch.bfloat16).to(device).eval()
+        for p in teacher.parameters():
+            p.requires_grad = False
+        note(event="teacher", path=args.teacher, weight=args.kd_weight, temp=args.kd_temp)
 
     books = load_books(args.books, skip={args.holdout}) if args.books else []
     held = None
@@ -616,7 +628,18 @@ def main():
                 if (labels[:, 0] == model.config.decoder_start_token_id).all():
                     labels = labels[:, 1:]
                 with torch.autocast("cuda" if torch.cuda.is_available() else "cpu", dtype=torch.bfloat16):
-                    loss = model(input_features=features.to(device), labels=labels).loss / args.accumulate
+                    if teacher is None:
+                        loss = model(input_features=features.to(device), labels=labels).loss / args.accumulate
+                    else:   # one encoder pass (frozen, shared), student and teacher decoders on the same labels
+                        with torch.no_grad():
+                            enc = model.model.encoder(features.to(device)).last_hidden_state
+                            t_logits = teacher(encoder_outputs=(enc,), labels=labels).logits.float()
+                        out = model(encoder_outputs=(enc,), labels=labels)
+                        T, mask = args.kd_temp, labels != -100
+                        kl = torch.nn.functional.kl_div(torch.log_softmax(out.logits.float() / T, -1),
+                                                        torch.log_softmax(t_logits / T, -1), log_target=True,
+                                                        reduction="none").sum(-1)[mask].mean() * T * T
+                        loss = ((1 - args.kd_weight) * out.loss + args.kd_weight * kl) / args.accumulate
             loss.backward()
             losses.append(loss.item() * args.accumulate)
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
