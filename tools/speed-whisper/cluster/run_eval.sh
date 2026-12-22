@@ -44,6 +44,8 @@ if [ ! -f "$V/ready" ] || ! "$V/bin/python" -c "import torch, speechwarp" 2>/dev
     sp=$("$V/bin/python" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
     shared=$("$B" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
     [ "$shared" != "$sp" ] && echo "$shared" > "$sp/lb-shared.pth"   # after our own packages on sys.path
+    "$V/bin/python" -c "import torch" 2>/dev/null ||   # no shared torch here (e.g. deb): CPU build
+      "$V/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu
     "$V/bin/pip" install -q "transformers==5.27.1" jiwer pyarrow soundfile "$C/speechwarp-0.3.7.tar.gz"
   else
     uv venv -q -p 3.12 "$V"
