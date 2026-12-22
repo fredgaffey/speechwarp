@@ -33,6 +33,7 @@ def main():
     ap.add_argument("--cost-expensive", type=float, default=150.0,
                     help="expensive method's cost in cheap-pass units (26 decodes, 20 of them beam 5)")
     ap.add_argument("--cache", help="json file caching the ROVER transcripts")
+    ap.add_argument("--context", type=int, default=2, help="word mode: words re-decoded either side of a flagged word")
     args = ap.parse_args()
 
     cheap = {}
@@ -103,6 +104,59 @@ def main():
             print(f"{gate:8s} {t:9.3f} {100 * f:7.0f}% {1 + f * args.cost_expensive:6.1f} {acc:11.1f}")
     acc, f = score([list(w) for *_, w in data])
     print(f"{'oracle':8s} {'':9s} {100 * f:7.0f}% {1 + f * args.cost_expensive:6.1f} {acc:11.1f}")
+
+    # Word mode: flag words whose min token log-prob is below t, plus `context` words either side; the expensive
+    # answer replaces just those spans (ROVER words aligned to them, with insertions inside a span). Cost: share of
+    # words in spans x cost_expensive (re-decoding short windows; ignores per-window overhead).
+    wdata = []
+    for s_ in stretches:
+        r = cheap[s_]
+        ref = r["ref"].split()
+        words = [w for c in r["conf"] for w, _ in c["words"]]
+        lps = [l for c in r["conf"] for _, l in c["words"]]
+        al = lev_align(words, rov[str(s_)])
+        wdata.append((ref, words, lps, al))
+    W = sum(len(x[1]) for x in wdata)
+
+    def wscore(t, oracle=False):
+        e = n_in = 0
+        for ref, words, lps, al in wdata:
+            if oracle:
+                bad = set(i for i, (a, b) in enumerate(p for p in lev_align(words, ref) if p[0] is not None) if a != b)
+            flag = [(i in bad) if oracle else (l < t) for i, l in enumerate(lps)]
+            span = [any(flag[max(0, i - args.context): i + args.context + 1]) for i in range(len(words))]
+            n_in += sum(span)
+            hyp, i = [], 0
+            for a, b in al:
+                if a is not None:
+                    if span[i]:
+                        if b is not None:
+                            hyp.append(b)
+                    else:
+                        hyp.append(a)
+                    i += 1
+                elif b is not None and (span[i] if i < len(span) else span[-1] if span else False):
+                    hyp.append(b)
+            e += errors(ref, hyp)
+        f = n_in / W
+        return 100 * (1 - e / N), f
+    print(f"word gate (+-{args.context} words)")
+    all_lps = np.array([l for x in wdata for l in x[2]])
+    for q in (2, 5, 10, 15, 20, 30):
+        t = float(np.percentile(all_lps, q))
+        acc, f = wscore(t)
+        print(f"{'word':8s} {t:9.3f} {100 * f:7.0f}% {1 + f * args.cost_expensive:6.1f} {acc:11.1f}")
+    acc, f = wscore(0, oracle=True)
+    print(f"{'oracle':8s} {'':9s} {100 * f:7.0f}% {1 + f * args.cost_expensive:6.1f} {acc:11.1f}")
+    # how well does word confidence spot wrong words? AUC over cheap words (wrong = not a hit in alignment to ref)
+    lab, sc = [], []
+    for ref, words, lps, _ in wdata:
+        hyp_side = [p for p in lev_align(words, ref) if p[0] is not None]
+        lab += [a != b for a, b in hyp_side]; sc += [-l for l in lps]
+    lab, sc = np.array(lab), np.array(sc)
+    order = np.argsort(sc); ranks = np.empty(len(sc)); ranks[order] = np.arange(1, len(sc) + 1)
+    pos = lab.sum(); auc = (ranks[lab].sum() - pos * (pos + 1) / 2) / max(1, pos * (len(lab) - pos))
+    print(f"word confidence vs word wrong: AUC {auc:.3f} ({100 * lab.mean():.1f}% of cheap words wrong)")
 
 
 if __name__ == "__main__":
