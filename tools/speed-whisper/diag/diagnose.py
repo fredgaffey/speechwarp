@@ -106,6 +106,25 @@ def held(audio, target_len, speed, hold, tension):
     return best
 
 
+def matched(audio, target_len, speed, **options):
+    """speechwarp nonlinear with `options`, requested speed bisected so the output has target_len samples."""
+    import speechwarp
+    lo, hi = speed * 0.5, speed * 2.0
+    best = None
+    for _ in range(14):
+        mid = (lo + hi) / 2
+        out = speechwarp.speed_up(audio, train.RATE, speed=min(mid, 20.0), **options)
+        if best is None or abs(len(out) - target_len) < abs(len(best) - target_len):
+            best = out
+        if abs(len(out) - target_len) <= target_len * 0.003:
+            break
+        if len(out) > target_len:
+            lo = mid
+        else:
+            hi = mid
+    return best
+
+
 def snap_cut(audio, step, search=0.25, frame=160):
     """Pieces of at most `step` samples, each ending at the quietest 10 ms frame in its last `search` share, so cuts
     fall in gaps between sounds rather than through words."""
@@ -180,12 +199,19 @@ def main():
                 # "zref4" = continuous zoom with reference 4 (zoom k = speed/4); "zref4long" also lifts the
                 # 100/speed piece cap so the piece fills the zoomed input window
                 long_piece = probe_core.endswith("long")
-                zoom = f"cont:{probe_core[4:].replace('long', '')}:400"
+                # "zref2cap6.5": reference 2, zoom capped at 6.5 (cont:2:400::6.5; needs SW_TRAIN=train_grid)
+                ref_part, _, cap = probe_core[4:].replace('long', '').partition("cap")
+                zoom = f"cont:{ref_part}:400" + (f"::{cap}" if cap else "")
             if probe_core.startswith("hold"):
                 # "hold2.5t0.5": speechwarp transient hold, tense blocks last >= 2.5 ms, tension threshold 0.5;
                 # the requested speed is calibrated per stretch so the output is as long as plain nonlinear's
                 ms, _, ten = probe_core[4:].partition("t")
                 audio = [held(a, len(f), speed, float(ms) / 1000, float(ten or 0.5)) for (a, _, _), f in zip(items, fast)]
+            if probe_core.startswith("pcap"):
+                # "pcap0.15": speechwarp pause cap (pauses cut to 0.15 s before speed-up, keep_speed so the speech
+                # slows to fill the time saved); requested speed calibrated so the output is as long as plain's
+                cap_s = float(probe_core[4:])
+                audio = [matched(a, len(f), speed, pause_cap=cap_s, keep_speed=True) for (a, _, _), f in zip(items, fast)]
             if probe_core.startswith("piece"):
                 piece = float(probe_core[5:]) / speed
             elif probe_core == "beam5":
