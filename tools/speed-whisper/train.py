@@ -633,12 +633,18 @@ def main():
                     else:   # one encoder pass (frozen, shared), student and teacher decoders on the same labels
                         with torch.no_grad():
                             enc = model.model.encoder(features.to(device)).last_hidden_state
-                            t_logits = teacher(encoder_outputs=(enc,), labels=labels).logits.float()
+                            t_logits = teacher(encoder_outputs=(enc,), labels=labels).logits
                         out = model(encoder_outputs=(enc,), labels=labels)
                         T, mask = args.kd_temp, labels != -100
-                        kl = torch.nn.functional.kl_div(torch.log_softmax(out.logits.float() / T, -1),
-                                                        torch.log_softmax(t_logits / T, -1), log_target=True,
-                                                        reduction="none").sum(-1)[mask].mean() * T * T
+                        s_rows, t_rows = out.logits[mask], t_logits[mask]       # valid positions only: [N, vocab]
+                        del t_logits
+                        kl = 0.0
+                        for c in range(0, s_rows.shape[0], 256):               # chunks: full-vocab fp32 is large
+                            kl = kl + torch.nn.functional.kl_div(
+                                torch.log_softmax(s_rows[c:c + 256].float() / T, -1),
+                                torch.log_softmax(t_rows[c:c + 256].float() / T, -1), log_target=True,
+                                reduction="sum")
+                        kl = kl / max(1, s_rows.shape[0]) * T * T
                         loss = ((1 - args.kd_weight) * out.loss + args.kd_weight * kl) / args.accumulate
             loss.backward()
             losses.append(loss.item() * args.accumulate)
