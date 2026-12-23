@@ -18,7 +18,7 @@ import torch.nn.functional as F
 
 
 class FastDecoder:
-    def __init__(self, model, batch, graphs=None, check_every=8):
+    def __init__(self, model, batch, graphs=None, check_every=8, compact=False):
         self.m = model
         cfg, gen = model.config, model.generation_config
         dec = model.model.decoder
@@ -32,6 +32,12 @@ class FastDecoder:
         self.dev, self.dt = p.device, p.dtype
         self.graphs = (self.dev.type == "cuda") if graphs is None else graphs
         self.check_every = check_every
+        # compact (no graphs only): every check_every steps, drop rows that have finished once a quarter of the rows
+        # are done, and attend only over the filled part of the self-attention cache (rounded up to 64 slots). The
+        # decoder is bound by memory traffic (cross keys/values are read for every row every step), so rows that keep
+        # writing <|endoftext|> until the batch's longest piece ends cost as much as live ones.
+        self.compact = compact and not self.graphs
+        self.tc = None
         self.eot = gen.eos_token_id
         lang = gen.lang_to_id["<|en|>"]
         self.prompt = [gen.decoder_start_token_id, lang, gen.task_to_id["transcribe"], gen.no_timestamps_token_id]
@@ -52,6 +58,8 @@ class FastDecoder:
         self.done = torch.zeros(B, dtype=torch.bool, device=self.dev)
         self.out = torch.full((B, T), self.eot, dtype=torch.long, device=self.dev)
         self.ar = torch.arange(T, device=self.dev)
+        self.rows = torch.arange(B, device=self.dev)
+        self.full = (self.k, self.v, self.tok, self.done, self.rows)
         self.graph = None
 
     def _heads(self, x):  # (B, n, H*D) -> (B, H, n, D)
@@ -64,7 +72,9 @@ class FastDecoder:
             ks.append(self._heads(lyr.encoder_attn.k_proj(enc)))
             vs.append(self._heads(lyr.encoder_attn.v_proj(enc)))
         ck, cv = torch.stack(ks), torch.stack(vs)
-        if self.ck is None or self.ck.shape != ck.shape:
+        if self.compact:
+            self.ck, self.cv = ck, cv
+        elif self.ck is None or self.ck.shape != ck.shape:
             self.ck, self.cv = ck.clone(), cv.clone()
             self.graph = None
         else:
@@ -75,14 +85,15 @@ class FastDecoder:
         """One decoder step for every row at position self.pos; writes the next token into self.tok."""
         pos = self.pos
         x = self.dec.embed_tokens(self.tok[:, None]) + self.dec.embed_positions.weight[pos][None]   # (B, 1, C)
-        mask = (self.ar <= pos)[None, None, None, :]                                                # (1,1,1,T)
+        tc = self.tc or self.T
+        mask = (self.ar[:tc] <= pos)[None, None, None, :]                                           # (1,1,1,tc)
         for i, lyr in enumerate(self.dec.layers):
             a = lyr.self_attn
             h = lyr.self_attn_layer_norm(x)
             q = self._heads(a.q_proj(h))
             self.k[i].index_copy_(2, pos, self._heads(a.k_proj(h)))
             self.v[i].index_copy_(2, pos, self._heads(a.v_proj(h)))
-            o = F.scaled_dot_product_attention(q, self.k[i], self.v[i], attn_mask=mask)
+            o = F.scaled_dot_product_attention(q, self.k[i, :, :, :tc], self.v[i, :, :, :tc], attn_mask=mask)
             x = x + a.out_proj(o.transpose(1, 2).reshape(x.shape))
             c = lyr.encoder_attn
             h = lyr.encoder_attn_layer_norm(x)
@@ -97,7 +108,7 @@ class FastDecoder:
         nxt = torch.where(self.done, torch.full_like(self.tok, self.eot), logits.argmax(-1))
         self.done |= nxt == self.eot
         self.tok.copy_(nxt)
-        self.out.index_copy_(1, pos, nxt[:, None])
+        self.out.index_put_((self.rows, pos.expand_as(self.rows)), nxt)
         self.pos.add_(1)
 
     def _capture(self):
@@ -117,22 +128,41 @@ class FastDecoder:
     @torch.no_grad()
     def __call__(self, features, max_new_tokens=440):
         assert features.shape[0] == self.B, "pad the batch to the decoder's batch size"
-        enc = self.m.model.encoder(features).last_hidden_state
+        return self.decode_encoded(self.m.model.encoder(features).last_hidden_state, max_new_tokens)
+
+    @torch.no_grad()
+    def decode_encoded(self, enc, max_new_tokens=440, fixed_steps=None):
+        """Decode from encoder output (B, S, C). fixed_steps: run exactly this many steps (timing), ignoring eot."""
         self._cross(enc)
         if self.graphs and self.graph is None:
             self._capture()
+        self.k, self.v, self.tok, self.done, self.rows = self.full
         self.pos.zero_(); self.done.zero_(); self.out.fill_(self.eot)
         run = self.graph.replay if self.graphs else self._step
         P = len(self.prompt)
         steps = 0
         for t in range(P - 1 + max_new_tokens):
+            if self.compact:
+                self.tc = min(self.T, (t // 64 + 1) * 64)
             if t < P:
                 self.tok.fill_(self.prompt[t])
                 if t == P - 1:
                     self.done.zero_()   # prompt steps' own predictions are discarded
             run()
             steps += 1
-            if t >= P - 1 and (t - P + 1) % self.check_every == self.check_every - 1 and bool(self.done.all()):
-                break
+            if fixed_steps is not None:
+                if steps >= fixed_steps:
+                    break
+                continue
+            if t >= P - 1 and (t - P + 1) % self.check_every == self.check_every - 1:
+                live = ~self.done
+                n = int(live.sum())
+                if n == 0:
+                    break
+                if self.compact and n <= 0.75 * self.tok.shape[0]:
+                    idx = live.nonzero().squeeze(1)
+                    self.k, self.v = self.k[:, idx], self.v[:, idx]
+                    self.ck, self.cv = self.ck[:, idx], self.cv[:, idx]
+                    self.tok, self.done, self.rows = self.tok[idx], self.done[idx], self.rows[idx]
         n = steps - (P - 1)
         return self.out[:, P - 1:P - 1 + n].clone()

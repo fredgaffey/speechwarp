@@ -50,12 +50,12 @@ def main():
     ap.add_argument("--chapters", type=int, default=20)
     ap.add_argument("--config", action="append", default=[],
                     help='"name|model path|speed|zoom ref or spec (cont:...)|beams|snap(0/1)", repeatable; replaces CONFIGS')
-    ap.add_argument("--decode", default="eager", choices=["eager", "static", "compile", "fast", "graph"],
+    ap.add_argument("--decode", default="eager", choices=["eager", "static", "compile", "fast", "graph", "compact"],
                     help="eager: dynamic KV cache (the default so far); static: preallocated cache, no compile; "
                          "compile: static cache + transformers' auto torch.compile (CUDA graphs) of the decoder step; "
-                         "fast: fastdec.py's minimal greedy loop (same tokens, no generate()); graph: fast + one CUDA graph per step")
+                         "fast: fastdec.py's minimal greedy loop (same tokens, no generate()); graph: fast + one CUDA graph per step; compact: fast, dropping finished rows and reading only the filled self cache")
     args = ap.parse_args()
-    custom = args.decode in ("fast", "graph")
+    custom = args.decode in ("fast", "graph", "compact")
     gen_extra = {} if args.decode == "eager" or custom else dict(cache_implementation="static", disable_compile=args.decode == "static")
     configs = [(n, m, float(sp), r, int(b), sn == "1") for n, m, sp, r, b, sn in (c.split("|") for c in args.config)] \
         or CONFIGS
@@ -67,6 +67,9 @@ def main():
     loaded = {}
     for name, path, speed, ref, beams, snap in configs:
         if path not in loaded:
+            for _, m_old in loaded.values():
+                m_old._fastdec = None
+            model = m_old = None
             loaded.clear(); torch.cuda.empty_cache()
             loaded[path] = (WhisperProcessor.from_pretrained(path),
                             WhisperForConditionalGeneration.from_pretrained(path, torch_dtype=dtype).to(device).eval())
@@ -75,7 +78,7 @@ def main():
             assert beams == 1, "fastdec is greedy only"
             if getattr(model, "_fastdec", None) is None:
                 from fastdec import FastDecoder
-                model._fastdec = FastDecoder(model, batch=32, graphs=args.decode == "graph")
+                model._fastdec = FastDecoder(model, batch=32, graphs=args.decode == "graph", compact=args.decode == "compact")
         t0 = time.perf_counter()
         fast = [paper_eval.speed_up(a, speed, "nonlinear") if speed != 1 else a for a, _, _ in items]
         t_speedup = time.perf_counter() - t0
